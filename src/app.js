@@ -1105,6 +1105,47 @@ function createApp(options = {}) {
           userId: uid,
           isTyping: Boolean(msg.isTyping)
         }, uid);
+        return;
+      }
+
+      const CALL_SIGNALS = new Set(['call:invite', 'call:answer', 'call:ice', 'call:reject', 'call:hangup']);
+      if (msg && CALL_SIGNALS.has(msg.type) && typeof msg.conversationId === 'string') {
+        const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(msg.conversationId);
+        if (!conv || conv.is_group || !isConversationParticipant(db, conv, uid)) return;
+        const peerId = conv.user1_id === uid ? conv.user2_id : conv.user1_id;
+        if (!peerId || getBlockState(db, uid, peerId).anyBlocked) {
+          emitToUser(uid, { type: 'call:unavailable', conversationId: conv.id, reason: 'Call unavailable.' });
+          return;
+        }
+        const peerRow = db.prepare('SELECT id, is_bot FROM users WHERE id = ?').get(peerId);
+        if (!peerRow || peerRow.is_bot) {
+          emitToUser(uid, { type: 'call:unavailable', conversationId: conv.id, reason: 'Cannot call assistant bot.' });
+          return;
+        }
+        if (msg.type === 'call:invite') {
+          const peerSockets = userSockets.get(peerId);
+          if (!peerSockets || peerSockets.size === 0) {
+            emitToUser(uid, { type: 'call:unavailable', conversationId: conv.id, reason: 'User is offline.' });
+            return;
+          }
+          const callerRow = db.prepare('SELECT * FROM users WHERE id = ?').get(uid);
+          emitToUser(peerId, {
+            type: 'call:invite',
+            conversationId: conv.id,
+            callType: msg.callType === 'video' ? 'video' : 'audio',
+            offer: msg.offer,
+            fromUser: toPublicUser(callerRow, getOnlineUserIds())
+          });
+        } else {
+          emitToUser(peerId, {
+            type: msg.type,
+            conversationId: conv.id,
+            fromUserId: uid,
+            answer: msg.answer,
+            candidate: msg.candidate,
+            reason: msg.reason
+          });
+        }
       }
     });
 

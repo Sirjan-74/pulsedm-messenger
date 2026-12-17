@@ -1763,3 +1763,112 @@ textarea {
   gap: 10px;
   padding: 6px 0;
 }
+
+/* --- WEBRTC CALL OVERLAY --- */
+.call-overlay {
+  position: fixed;
+  inset: 0;
+  background: radial-gradient(circle at top, #1f1638 0%, #09090b 70%);
+  z-index: 95;
+  display: grid;
+  place-items: center;
+}
+
+.call-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.call-remote-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  background: #000;
+}
+
+.call-local-video {
+  position: absolute;
+  top: 20px;
+  right: 20px;
+  width: 150px;
+  height: 210px;
+  object-fit: cover;
+  border-radius: 16px;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  box-shadow: var(--shadow);
+  z-index: 3;
+  background: #111;
+}
+
+.call-avatar-card {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+  color: #fff;
+  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.6);
+}
+
+.call-avatar-card h2 {
+  margin: 6px 0 0;
+  font-size: 24px;
+}
+
+.call-status-text {
+  margin: 0;
+  font-size: 14px;
+  color: rgba(255, 255, 255, 0.8);
+}
+
+.call-controls {
+  position: absolute;
+  bottom: 36px;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  z-index: 4;
+}
+
+.call-circle-btn {
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+  border: 0;
+  background: rgba(255, 255, 255, 0.18);
+  backdrop-filter: blur(8px);
+  color: #fff;
+  font-size: 20px;
+  font-weight: 700;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  transition: transform 0.12s, background 0.15s;
+}
+
+.call-circle-btn:hover {
+  transform: scale(1.06);
+}
+
+.call-circle-btn.off {
+  background: rgba(255, 255, 255, 0.08);
+  opacity: 0.6;
+}
+
+.call-circle-btn.accept {
+  background: #22c55e;
+}
+
+.call-circle-btn.decline {
+  background: #ed4956;
+}

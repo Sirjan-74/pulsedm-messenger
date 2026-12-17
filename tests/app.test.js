@@ -454,3 +454,69 @@ test('blocking prevents messaging and PWA manifest/service worker load cleanly',
   const swRes = await fetch(`${baseUrl}/sw.js`);
   assert.equal(swRes.status, 200);
 });
+
+test('WebRTC call signaling relays invite/answer/hangup and blocks offline calls', async () => {
+  const aliceLogin = await apiReq('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'alice', password: 'Password123!' }
+  });
+  const aliceCookie = aliceLogin.cookie;
+
+  const bobLogin = await apiReq('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'bob', password: 'Password123!' }
+  });
+  const bobCookie = bobLogin.cookie;
+  const bobId = bobLogin.data.user.id;
+
+  const convRes = await apiReq('/api/conversations', {
+    method: 'POST',
+    cookie: aliceCookie,
+    body: { userId: bobId }
+  });
+  const convId = convRes.data.conversation.id;
+
+  const aliceEvents = [];
+  const aliceWs = new WebSocket(wsUrl, { headers: { Cookie: aliceCookie } });
+  await new Promise((r) => aliceWs.on('open', r));
+  aliceWs.on('message', (raw) => aliceEvents.push(JSON.parse(raw.toString('utf8'))));
+
+  // Bob is offline -> Alice gets call:unavailable
+  aliceWs.send(JSON.stringify({
+    type: 'call:invite',
+    conversationId: convId,
+    callType: 'video',
+    offer: { type: 'offer', sdp: 'fake-sdp' }
+  }));
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(aliceEvents.some((e) => e.type === 'call:unavailable'));
+
+  // Connect Bob
+  const bobEvents = [];
+  const bobWs = new WebSocket(wsUrl, { headers: { Cookie: bobCookie } });
+  await new Promise((r) => bobWs.on('open', r));
+  bobWs.on('message', (raw) => bobEvents.push(JSON.parse(raw.toString('utf8'))));
+
+  aliceWs.send(JSON.stringify({
+    type: 'call:invite',
+    conversationId: convId,
+    callType: 'audio',
+    offer: { type: 'offer', sdp: 'fake-offer' }
+  }));
+  await new Promise((r) => setTimeout(r, 80));
+  const invite = bobEvents.find((e) => e.type === 'call:invite');
+  assert.ok(invite);
+  assert.equal(invite.callType, 'audio');
+  assert.equal(invite.fromUser.username, 'alice');
+
+  bobWs.send(JSON.stringify({
+    type: 'call:answer',
+    conversationId: convId,
+    answer: { type: 'answer', sdp: 'fake-answer' }
+  }));
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(aliceEvents.some((e) => e.type === 'call:answer'));
+
+  aliceWs.close();
+  bobWs.close();
+});

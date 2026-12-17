@@ -183,6 +183,17 @@
               </div>
             </div>
             <div class="chat-header-right">
+              <button id="audio-call-btn" class="icon-btn hidden" type="button" title="Audio Call" aria-label="Start audio call">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/>
+                </svg>
+              </button>
+              <button id="video-call-btn" class="icon-btn hidden" type="button" title="Video Call" aria-label="Start video call">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+                  <polygon points="23 7 16 12 23 17 23 7"/>
+                  <rect x="1" y="5" width="15" height="14" rx="2" ry="2"/>
+                </svg>
+              </button>
               <button id="vanish-toggle-btn" class="vanish-btn" type="button" title="Toggle Vanish Mode (disappearing messages)">
                 <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
                   <path d="M12 2a7 7 0 0 0-7 7v11l3-2 2 2 2-2 2 2 2-2 3 2V9a7 7 0 0 0-7-7z"/>
@@ -465,6 +476,30 @@
               <p class="muted-hint">No blocked users.</p>
             </div>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- CALL OVERLAY -->
+    <div id="call-overlay" class="call-overlay hidden" role="dialog" aria-modal="true">
+      <div class="call-stage">
+        <video id="call-remote-video" class="call-remote-video hidden" autoplay playsinline></video>
+        <video id="call-local-video" class="call-local-video hidden" autoplay playsinline muted></video>
+        <div id="call-avatar-card" class="call-avatar-card">
+          <div id="call-peer-avatar" class="avatar avatar-lg avatar-ring"></div>
+          <h2 id="call-peer-name"></h2>
+          <p id="call-status-text" class="call-status-text">Calling...</p>
+        </div>
+
+        <div id="call-ringing-controls" class="call-controls hidden">
+          <button id="call-decline-btn" class="call-circle-btn decline" type="button" title="Decline">✕</button>
+          <button id="call-accept-btn" class="call-circle-btn accept" type="button" title="Accept">✓</button>
+        </div>
+
+        <div id="call-active-controls" class="call-controls hidden">
+          <button id="call-mute-btn" class="call-circle-btn" type="button" title="Mute / Unmute">🎤</button>
+          <button id="call-cam-btn" class="call-circle-btn hidden" type="button" title="Camera On / Off">📷</button>
+          <button id="call-hangup-btn" class="call-circle-btn decline" type="button" title="End Call">✕</button>
         </div>
       </div>
     </div>

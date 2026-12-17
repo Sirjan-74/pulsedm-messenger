@@ -1,5 +1,6 @@
 import { api } from './api.js';
 import { VoiceRecorder, createVoicePlayerEl, formatDuration } from './audio.js';
+import { CallManager } from './call.js';
 
 const REACTIONS = ['❤️', '😂', '😮', '😢', '🙏', '👍', '🔥', '👏'];
 const QUICK_EMOJIS = ['❤️', '😂', '🔥', '😍', '🙌', '😭', '😎', '👍', '🎉', '✨', '💯', '🙏', '🥳', '🤯', '🤩', '🫶', '🎵', '📸'];
@@ -297,6 +298,8 @@ function handleWsEvent(ev) {
       }
     }
     loadConversations();
+  } else if (ev.type && ev.type.startsWith('call:')) {
+    callManager.handleSignal(ev);
   } else if (ev.type === 'presence') {
     for (const c of state.conversations) {
       if (c.otherUser && c.otherUser.id === ev.userId) {
@@ -584,6 +587,8 @@ function updateActiveHeader(conv) {
     renderAvatar(el('peer-avatar'), groupAv, true);
     el('peer-display-name').textContent = conv.title || 'Group Chat';
     el('peer-bot-badge').classList.add('hidden');
+    el('audio-call-btn').classList.add('hidden');
+    el('video-call-btn').classList.add('hidden');
     const names = (conv.members || []).map((m) => m.displayName.split(' ')[0]).join(', ');
     el('peer-status').textContent = `${conv.members?.length || 0} members · ${names}`;
     return;
@@ -591,6 +596,9 @@ function updateActiveHeader(conv) {
 
   const peer = conv.otherUser;
   if (!peer) return;
+  const canCall = !peer.isBot && !conv.blockState?.anyBlocked;
+  el('audio-call-btn').classList.toggle('hidden', !canCall);
+  el('video-call-btn').classList.toggle('hidden', !canCall);
   renderAvatar(el('peer-avatar'), peer, true);
   el('peer-display-name').textContent = peer.displayName;
   el('peer-bot-badge').classList.toggle('hidden', !peer.isBot);
@@ -1308,11 +1316,70 @@ function runInChatSearch(query) {
   }
 }
 
+const callManager = new CallManager({
+  sendSignal: (payload) => {
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      state.ws.send(JSON.stringify(payload));
+    }
+  },
+  onToast: (msg) => showToast(msg),
+  onStateChange: (info) => {
+    const overlay = el('call-overlay');
+    if (info.status === 'idle') {
+      overlay.classList.add('hidden');
+      el('call-remote-video').srcObject = null;
+      el('call-local-video').srcObject = null;
+      return;
+    }
+    overlay.classList.remove('hidden');
+    if (info.peerUser) {
+      renderAvatar(el('call-peer-avatar'), info.peerUser, false);
+      el('call-peer-name').textContent = info.peerUser.displayName;
+    }
+    if (info.durationText !== undefined) {
+      el('call-status-text').textContent = info.durationText;
+    }
+    const isRinging = info.status === 'ringing';
+    el('call-ringing-controls').classList.toggle('hidden', !isRinging);
+    el('call-active-controls').classList.toggle('hidden', isRinging);
+    el('call-cam-btn').classList.toggle('hidden', info.callType !== 'video');
+    el('call-mute-btn').classList.toggle('off', info.micMuted);
+    el('call-cam-btn').classList.toggle('off', info.camOff);
+
+    const isVideoConnected = info.callType === 'video' && info.status === 'connected';
+    el('call-remote-video').classList.toggle('hidden', !isVideoConnected);
+    el('call-local-video').classList.toggle('hidden', info.callType !== 'video' || !info.localStream);
+    el('call-avatar-card').classList.toggle('hidden', isVideoConnected);
+
+    if (info.remoteStream && el('call-remote-video').srcObject !== info.remoteStream) {
+      el('call-remote-video').srcObject = info.remoteStream;
+    }
+    if (info.localStream && el('call-local-video').srcObject !== info.localStream) {
+      el('call-local-video').srcObject = info.localStream;
+    }
+  }
+});
+
 // --- EVENT WIRING ---
 
 function init() {
   applyTheme(state.theme);
   updateNotifButtonUI();
+
+  // WebRTC call buttons
+  el('audio-call-btn').addEventListener('click', () => {
+    const conv = state.conversations.find((c) => c.id === state.activeConvId);
+    if (conv && !conv.isGroup && conv.otherUser) callManager.startCall(conv.id, conv.otherUser, 'audio');
+  });
+  el('video-call-btn').addEventListener('click', () => {
+    const conv = state.conversations.find((c) => c.id === state.activeConvId);
+    if (conv && !conv.isGroup && conv.otherUser) callManager.startCall(conv.id, conv.otherUser, 'video');
+  });
+  el('call-accept-btn').addEventListener('click', () => callManager.acceptIncoming());
+  el('call-decline-btn').addEventListener('click', () => callManager.declineIncoming());
+  el('call-hangup-btn').addEventListener('click', () => callManager.hangUp());
+  el('call-mute-btn').addEventListener('click', () => callManager.toggleMute());
+  el('call-cam-btn').addEventListener('click', () => callManager.toggleCamera());
 
   // PWA Service Worker & Install prompt
   if ('serviceWorker' in navigator) {
