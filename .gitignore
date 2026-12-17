@@ -4,3 +4,5 @@ uploads/
 .env
 *.log
 
+.neon
+.env.local
