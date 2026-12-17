@@ -57,11 +57,23 @@ export const api = {
   },
 
   searchUsers: (q = '') => request(`/api/users?q=${encodeURIComponent(q)}`),
+  getNotes: () => request('/api/notes'),
+  saveNote: (text) =>
+    request('/api/notes', {
+      method: 'POST',
+      body: JSON.stringify({ text })
+    }),
+  deleteNote: () => request('/api/notes', { method: 'DELETE' }),
   getConversations: () => request('/api/conversations'),
   createConversation: (userId) =>
     request('/api/conversations', {
       method: 'POST',
       body: JSON.stringify({ userId })
+    }),
+  createGroup: (title, memberIds) =>
+    request('/api/conversations/group', {
+      method: 'POST',
+      body: JSON.stringify({ title, memberIds })
     }),
   getMessages: (conversationId) =>
     request(`/api/conversations/${encodeURIComponent(conversationId)}/messages`),

@@ -13,6 +13,8 @@ const {
   createDatabase,
   toPublicUser,
   getOrCreateConversation,
+  createGroupConversation,
+  getConversationMemberIds,
   isConversationParticipant,
   formatMessageRow
 } = require('./db');
@@ -86,23 +88,75 @@ function createApp(options = {}) {
     }
   }
 
-  function broadcastPresence(userId, isOnline) {
-    const convs = db
-      .prepare('SELECT user1_id, user2_id FROM conversations WHERE user1_id = ? OR user2_id = ?')
-      .all(userId, userId);
-    const seen = new Set();
-    for (const c of convs) {
-      const peerId = c.user1_id === userId ? c.user2_id : c.user1_id;
-      if (peerId !== userId && !seen.has(peerId)) {
-        seen.add(peerId);
-        emitToUser(peerId, {
-          type: 'presence',
-          userId,
-          isOnline,
-          lastSeenAt: Date.now()
-        });
+  function emitToConversation(conversationId, payload, excludeUserId = null) {
+    const memberIds = getConversationMemberIds(db, conversationId);
+    for (const uid of memberIds) {
+      if (uid !== excludeUserId) {
+        emitToUser(uid, payload);
       }
     }
+  }
+
+  function emitToAllOnline(payload) {
+    const encoded = JSON.stringify(payload);
+    for (const sockets of userSockets.values()) {
+      for (const ws of sockets) {
+        if (ws.readyState === ws.OPEN) ws.send(encoded);
+      }
+    }
+  }
+
+  function broadcastPresence(userId, isOnline) {
+    const peers = db.prepare(`
+      SELECT DISTINCT cm2.user_id
+      FROM conversation_members cm1
+      JOIN conversation_members cm2 ON cm1.conversation_id = cm2.conversation_id
+      WHERE cm1.user_id = ? AND cm2.user_id != ?
+    `).all(userId, userId);
+
+    for (const p of peers) {
+      emitToUser(p.user_id, {
+        type: 'presence',
+        userId,
+        isOnline,
+        lastSeenAt: Date.now()
+      });
+    }
+  }
+
+  function buildConversationSummary(conv, currentUserId, onlineIds) {
+    const memberIds = getConversationMemberIds(db, conv.id);
+    const members = memberIds
+      .map((id) => db.prepare('SELECT * FROM users WHERE id = ?').get(id))
+      .filter(Boolean)
+      .map((u) => toPublicUser(u, onlineIds));
+
+    const otherMembers = members.filter((m) => m.id !== currentUserId);
+    const otherUser = conv.is_group ? null : (otherMembers[0] || members[0] || null);
+
+    const lastRow = db.prepare(`
+      SELECT * FROM messages
+      WHERE conversation_id = ?
+      ORDER BY created_at DESC
+      LIMIT 1
+    `).get(conv.id);
+
+    const unread = db.prepare(`
+      SELECT COUNT(*) AS count FROM messages
+      WHERE conversation_id = ? AND sender_id != ? AND read_at IS NULL AND is_deleted = 0
+    `).get(conv.id, currentUserId);
+
+    return {
+      id: conv.id,
+      isGroup: Boolean(conv.is_group),
+      title: conv.is_group ? (conv.title || 'Group Chat') : (otherUser?.displayName || 'Chat'),
+      avatarColor: conv.is_group ? pickAvatarColor(conv.id) : (otherUser?.avatarColor || pickAvatarColor(conv.id)),
+      members,
+      otherUser,
+      lastMessage: lastRow ? formatMessageRow(db, lastRow) : null,
+      unreadCount: unread ? unread.count : 0,
+      updatedAt: conv.updated_at
+    };
   }
 
   function resolveSessionUser(rawToken) {
@@ -403,6 +457,69 @@ function createApp(options = {}) {
     });
   });
 
+  // --- NOTES (24-Hour Instagram Inbox Statuses) ---
+
+  app.get('/api/notes', requireAuth, (req, res) => {
+    const now = Date.now();
+    db.prepare('DELETE FROM notes WHERE expires_at <= ?').run(now);
+    const rows = db.prepare(`
+      SELECT n.id, n.user_id, n.text, n.created_at, n.expires_at, u.*
+      FROM notes n
+      JOIN users u ON u.id = n.user_id
+      WHERE n.expires_at > ?
+      ORDER BY CASE WHEN n.user_id = ? THEN 0 ELSE 1 END, n.created_at DESC
+      LIMIT 40
+    `).all(now, req.user.id);
+
+    const onlineIds = getOnlineUserIds();
+    return res.json({
+      notes: rows.map((r) => ({
+        id: r.id,
+        userId: r.user_id,
+        text: r.text,
+        createdAt: r.created_at,
+        expiresAt: r.expires_at,
+        user: toPublicUser(r, onlineIds)
+      }))
+    });
+  });
+
+  app.post('/api/notes', requireAuth, (req, res) => {
+    const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    if (!text || text.length > 60) {
+      return res.status(400).json({ error: 'Note must be between 1 and 60 characters.' });
+    }
+    const now = Date.now();
+    const expiresAt = now + 24 * 60 * 60 * 1000;
+    const id = crypto.randomUUID();
+    db.prepare(`
+      INSERT INTO notes (id, user_id, text, created_at, expires_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(user_id) DO UPDATE SET
+        id = excluded.id,
+        text = excluded.text,
+        created_at = excluded.created_at,
+        expires_at = excluded.expires_at
+    `).run(id, req.user.id, text, now, expiresAt);
+
+    const note = {
+      id,
+      userId: req.user.id,
+      text,
+      createdAt: now,
+      expiresAt,
+      user: toPublicUser(req.user, getOnlineUserIds())
+    };
+    emitToAllOnline({ type: 'note:updated' });
+    return res.status(201).json({ note });
+  });
+
+  app.delete('/api/notes', requireAuth, (req, res) => {
+    db.prepare('DELETE FROM notes WHERE user_id = ?').run(req.user.id);
+    emitToAllOnline({ type: 'note:updated' });
+    return res.json({ ok: true });
+  });
+
   // --- USERS & CONVERSATIONS ---
 
   app.get('/api/users', requireAuth, (req, res) => {
@@ -431,35 +548,14 @@ function createApp(options = {}) {
   app.get('/api/conversations', requireAuth, (req, res) => {
     const onlineIds = getOnlineUserIds();
     const convs = db.prepare(`
-      SELECT * FROM conversations
-      WHERE user1_id = ? OR user2_id = ?
-      ORDER BY updated_at DESC
-    `).all(req.user.id, req.user.id);
+      SELECT DISTINCT c.*
+      FROM conversations c
+      LEFT JOIN conversation_members cm ON cm.conversation_id = c.id
+      WHERE cm.user_id = ? OR c.user1_id = ? OR c.user2_id = ?
+      ORDER BY c.updated_at DESC
+    `).all(req.user.id, req.user.id, req.user.id);
 
-    const items = convs.map((conv) => {
-      const peerId = conv.user1_id === req.user.id ? conv.user2_id : conv.user1_id;
-      const peerRow = db.prepare('SELECT * FROM users WHERE id = ?').get(peerId);
-      const lastRow = db.prepare(`
-        SELECT * FROM messages
-        WHERE conversation_id = ?
-        ORDER BY created_at DESC
-        LIMIT 1
-      `).get(conv.id);
-
-      const unread = db.prepare(`
-        SELECT COUNT(*) AS count FROM messages
-        WHERE conversation_id = ? AND sender_id != ? AND read_at IS NULL AND is_deleted = 0
-      `).get(conv.id, req.user.id);
-
-      return {
-        id: conv.id,
-        otherUser: toPublicUser(peerRow, onlineIds),
-        lastMessage: lastRow ? formatMessageRow(db, lastRow) : null,
-        unreadCount: unread ? unread.count : 0,
-        updatedAt: conv.updated_at
-      };
-    });
-
+    const items = convs.map((conv) => buildConversationSummary(conv, req.user.id, onlineIds));
     return res.json({ conversations: items });
   });
 
@@ -476,19 +572,53 @@ function createApp(options = {}) {
     const conv = getOrCreateConversation(db, req.user.id, target.id);
     const onlineIds = getOnlineUserIds();
     return res.status(201).json({
-      conversation: {
-        id: conv.id,
-        otherUser: toPublicUser(target, onlineIds),
-        unreadCount: 0,
-        updatedAt: conv.updated_at
+      conversation: buildConversationSummary(conv, req.user.id, onlineIds)
+    });
+  });
+
+  app.post('/api/conversations/group', requireAuth, (req, res) => {
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    const rawMembers = Array.isArray(req.body?.memberIds) ? req.body.memberIds : [];
+    const cleanMemberIds = Array.from(
+      new Set(rawMembers.filter((id) => typeof id === 'string' && id.trim() && id !== req.user.id))
+    );
+
+    if (title.length < 2 || title.length > 48) {
+      return res.status(400).json({ error: 'Group name must be between 2 and 48 characters.' });
+    }
+    if (cleanMemberIds.length < 2) {
+      return res.status(400).json({ error: 'Select at least 2 other people to create a group chat.' });
+    }
+    if (cleanMemberIds.length > 25) {
+      return res.status(400).json({ error: 'Group chats are limited to 26 members.' });
+    }
+
+    for (const uid of cleanMemberIds) {
+      const exists = db.prepare('SELECT id FROM users WHERE id = ?').get(uid);
+      if (!exists) {
+        return res.status(404).json({ error: 'One or more selected users were not found.' });
       }
+    }
+
+    const conv = createGroupConversation(db, req.user.id, title, cleanMemberIds);
+    const onlineIds = getOnlineUserIds();
+
+    for (const uid of cleanMemberIds) {
+      emitToUser(uid, {
+        type: 'conversation:new',
+        conversation: buildConversationSummary(conv, uid, onlineIds)
+      });
+    }
+
+    return res.status(201).json({
+      conversation: buildConversationSummary(conv, req.user.id, onlineIds)
     });
   });
 
   app.get('/api/conversations/:id/messages', requireAuth, (req, res) => {
     const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(req.params.id);
     if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
-    if (!isConversationParticipant(conv, req.user.id)) {
+    if (!isConversationParticipant(db, conv, req.user.id)) {
       return res.status(403).json({ error: 'Access denied.' });
     }
 
@@ -499,13 +629,12 @@ function createApp(options = {}) {
     `).run(now, conv.id, req.user.id);
 
     if (readUpdate.changes > 0) {
-      const peerId = conv.user1_id === req.user.id ? conv.user2_id : conv.user1_id;
-      emitToUser(peerId, {
+      emitToConversation(conv.id, {
         type: 'message:read',
         conversationId: conv.id,
         readerId: req.user.id,
         readAt: now
-      });
+      }, req.user.id);
     }
 
     const limit = Math.min(Math.max(parseInt(req.query.limit || '80', 10) || 80, 1), 150);
@@ -537,7 +666,7 @@ function createApp(options = {}) {
   app.post('/api/conversations/:id/read', requireAuth, (req, res) => {
     const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(req.params.id);
     if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
-    if (!isConversationParticipant(conv, req.user.id)) {
+    if (!isConversationParticipant(db, conv, req.user.id)) {
       return res.status(403).json({ error: 'Access denied.' });
     }
     const now = Date.now();
@@ -547,13 +676,12 @@ function createApp(options = {}) {
     `).run(now, conv.id, req.user.id);
 
     if (result.changes > 0) {
-      const peerId = conv.user1_id === req.user.id ? conv.user2_id : conv.user1_id;
-      emitToUser(peerId, {
+      emitToConversation(conv.id, {
         type: 'message:read',
         conversationId: conv.id,
         readerId: req.user.id,
         readAt: now
-      });
+      }, req.user.id);
     }
     return res.json({ ok: true, updated: result.changes });
   });
@@ -575,7 +703,7 @@ function createApp(options = {}) {
   app.post('/api/conversations/:id/messages', requireAuth, maybeMultipart, (req, res) => {
     const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(req.params.id);
     if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
-    if (!isConversationParticipant(conv, req.user.id)) {
+    if (!isConversationParticipant(db, conv, req.user.id)) {
       return res.status(403).json({ error: 'Access denied.' });
     }
 
@@ -647,21 +775,22 @@ function createApp(options = {}) {
     const insertedRow = db.prepare('SELECT * FROM messages WHERE id = ?').get(msgId);
     const formatted = formatMessageRow(db, insertedRow);
 
-    const peerId = conv.user1_id === req.user.id ? conv.user2_id : conv.user1_id;
-    emitToUser(req.user.id, { type: 'message:new', message: formatted });
-    emitToUser(peerId, { type: 'message:new', message: formatted });
+    emitToConversation(conv.id, { type: 'message:new', message: formatted });
 
-    const peer = db.prepare('SELECT id, is_bot FROM users WHERE id = ?').get(peerId);
-    if (peer && peer.is_bot) {
-      scheduleBotReply({
-        db,
-        uploadDir,
-        conversation: conv,
-        incomingMessage: formatted,
-        recipientUserId: req.user.id,
-        botUserId: peer.id,
-        emitToUser
-      });
+    if (!conv.is_group) {
+      const peerId = conv.user1_id === req.user.id ? conv.user2_id : conv.user1_id;
+      const peer = db.prepare('SELECT id, is_bot FROM users WHERE id = ?').get(peerId);
+      if (peer && peer.is_bot) {
+        scheduleBotReply({
+          db,
+          uploadDir,
+          conversation: conv,
+          incomingMessage: formatted,
+          recipientUserId: req.user.id,
+          botUserId: peer.id,
+          emitToUser
+        });
+      }
     }
 
     return res.status(201).json({ message: formatted });
@@ -677,7 +806,7 @@ function createApp(options = {}) {
     if (!msg) return res.status(404).json({ error: 'Message not found.' });
 
     const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(msg.conversation_id);
-    if (!isConversationParticipant(conv, req.user.id)) {
+    if (!isConversationParticipant(db, conv, req.user.id)) {
       return res.status(403).json({ error: 'Access denied.' });
     }
     if (msg.is_deleted) {
@@ -708,8 +837,7 @@ function createApp(options = {}) {
       messageId: msg.id,
       reactions
     };
-    emitToUser(conv.user1_id, payload);
-    emitToUser(conv.user2_id, payload);
+    emitToConversation(conv.id, payload);
 
     return res.json({ reactions });
   });
@@ -739,8 +867,7 @@ function createApp(options = {}) {
         conversationId: conv.id,
         messageId: msg.id
       };
-      emitToUser(conv.user1_id, payload);
-      emitToUser(conv.user2_id, payload);
+      emitToConversation(conv.id, payload);
     }
 
     return res.json({ ok: true });
@@ -754,7 +881,7 @@ function createApp(options = {}) {
 
     if (media.kind !== 'avatar') {
       const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(media.conversation_id);
-      if (!isConversationParticipant(conv, req.user.id)) {
+      if (!isConversationParticipant(db, conv, req.user.id)) {
         return res.status(403).json({ error: 'Access denied to this conversation media.' });
       }
     }
@@ -837,14 +964,13 @@ function createApp(options = {}) {
       }
       if (msg && msg.type === 'typing' && typeof msg.conversationId === 'string') {
         const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(msg.conversationId);
-        if (!isConversationParticipant(conv, uid)) return;
-        const peerId = conv.user1_id === uid ? conv.user2_id : conv.user1_id;
-        emitToUser(peerId, {
+        if (!isConversationParticipant(db, conv, uid)) return;
+        emitToConversation(conv.id, {
           type: 'typing',
           conversationId: conv.id,
           userId: uid,
           isTyping: Boolean(msg.isTyping)
-        });
+        }, uid);
       }
     });
 

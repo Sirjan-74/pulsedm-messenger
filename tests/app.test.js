@@ -264,3 +264,67 @@ test('real-time WebSocket text, image, audio, reactions, and participant-only me
   bobWs.close();
 });
 
+
+test('24-hour inbox notes and multi-member group chats', async () => {
+  const bobLogin = await apiReq('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'bob', password: 'Password123!' }
+  });
+  const bobCookie = bobLogin.cookie;
+
+  const charlieLogin = await apiReq('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'charlie', password: 'Password123!' }
+  });
+  const charlieCookie = charlieLogin.cookie;
+  const charlieId = charlieLogin.data.user.id;
+
+  const aliceLogin = await apiReq('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'alice', password: 'Password123!' }
+  });
+  const aliceCookie = aliceLogin.cookie;
+  const aliceId = aliceLogin.data.user.id;
+
+  // Bob shares a note
+  const notePost = await apiReq('/api/notes', {
+    method: 'POST',
+    cookie: bobCookie,
+    body: { text: 'Coding PulseDM!' }
+  });
+  assert.equal(notePost.res.status, 201);
+
+  const notesList = await apiReq('/api/notes', { cookie: charlieCookie });
+  assert.equal(notesList.res.status, 200);
+  assert.ok(notesList.data.notes.some((n) => n.text === 'Coding PulseDM!'));
+
+  // Bob creates a group chat with Alice and Charlie
+  const groupRes = await apiReq('/api/conversations/group', {
+    method: 'POST',
+    cookie: bobCookie,
+    body: { title: 'Squad Chat', memberIds: [aliceId, charlieId] }
+  });
+  assert.equal(groupRes.res.status, 201);
+  assert.equal(groupRes.data.conversation.isGroup, true);
+  assert.equal(groupRes.data.conversation.title, 'Squad Chat');
+  const groupId = groupRes.data.conversation.id;
+
+  // Alice sends a message to the group
+  const msgRes = await apiReq(`/api/conversations/${groupId}/messages`, {
+    method: 'POST',
+    cookie: aliceCookie,
+    body: { type: 'text', body: 'Hello Squad!' }
+  });
+  assert.equal(msgRes.res.status, 201);
+  assert.equal(msgRes.data.message.sender.username, 'alice');
+
+  // Charlie reads the group messages
+  const charlieMsgs = await apiReq(`/api/conversations/${groupId}/messages`, { cookie: charlieCookie });
+  assert.equal(charlieMsgs.res.status, 200);
+  assert.equal(charlieMsgs.data.messages.length, 1);
+  assert.equal(charlieMsgs.data.messages[0].body, 'Hello Squad!');
+
+  // Delete Bob's note
+  const delNote = await apiReq('/api/notes', { method: 'DELETE', cookie: bobCookie });
+  assert.equal(delNote.res.status, 200);
+});

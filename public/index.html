@@ -127,6 +127,8 @@
 
         <div id="user-search-results" class="search-results hidden"></div>
 
+        <div id="notes-strip" class="notes-strip" aria-label="24-hour status notes"></div>
+
         <div class="section-label">Messages</div>
         <div id="conversation-list" class="conversation-list" role="list"></div>
       </aside>
@@ -281,18 +283,51 @@
       </section>
     </div>
 
-    <!-- NEW CHAT MODAL -->
+    <!-- NEW CHAT / GROUP MODAL -->
     <div id="new-chat-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
       <div class="modal-card">
         <div class="modal-header">
           <h3>New Message</h3>
           <button id="close-new-chat" class="icon-btn" type="button">&times;</button>
         </div>
+        <div class="modal-tabs" role="tablist">
+          <button id="mode-dm-btn" class="modal-tab active" type="button">Direct Message</button>
+          <button id="mode-group-btn" class="modal-tab" type="button">Create Group</button>
+        </div>
+        <div id="group-title-wrap" class="modal-group-title hidden">
+          <input id="group-title-input" type="text" maxlength="48" placeholder="Group name (e.g. Weekend Squad)..." autocomplete="off" />
+          <span id="group-count-badge" class="group-count-badge">0 selected</span>
+        </div>
         <div class="modal-search">
           <span>To:</span>
           <input id="modal-user-search" type="search" placeholder="Search username or name..." autocomplete="off" />
         </div>
         <div id="modal-user-list" class="modal-user-list"></div>
+        <div id="group-create-footer" class="modal-footer-bar hidden">
+          <button id="create-group-submit" class="btn-primary" type="button" disabled>Create Group Chat</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- NOTE MODAL -->
+    <div id="note-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 id="note-modal-title">Share a Note</h3>
+          <button id="close-note-modal" class="icon-btn" type="button">&times;</button>
+        </div>
+        <div class="modal-body">
+          <form id="note-form" class="modal-form">
+            <label class="field">
+              <span id="note-field-label">Visible for 24 hours (max 60 characters)</span>
+              <input id="note-input" type="text" maxlength="60" placeholder="Share what's on your mind..." required />
+            </label>
+            <div class="modal-footer-actions">
+              <button id="delete-note-btn" class="btn-danger hidden" type="button">Delete Note</button>
+              <button id="save-note-btn" class="btn-primary btn-sm" type="submit">Share Note</button>
+            </div>
+          </form>
+        </div>
       </div>
     </div>
 
