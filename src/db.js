@@ -4,12 +4,106 @@ const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { hashPassword, pickAvatarColor } = require('./security');
 
-function createDatabase(dbPath) {
-  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-  const db = new DatabaseSync(dbPath);
-  db.exec('PRAGMA journal_mode = WAL;');
+function toPgPlaceholders(sql) {
+  let out = '';
+  let idx = 1;
+  let inSingle = false;
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i];
+    if (ch === "'") {
+      if (inSingle && sql[i + 1] === "'") {
+        out += "''";
+        i += 1;
+        continue;
+      }
+      inSingle = !inSingle;
+      out += ch;
+    } else if (ch === '?' && !inSingle) {
+      out += `$${idx}`;
+      idx += 1;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
 
-  db.exec(`
+function createSqliteAdapter(dbPath) {
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const raw = new DatabaseSync(dbPath);
+  raw.exec('PRAGMA journal_mode = WAL;');
+
+  return {
+    isPostgres: false,
+    raw,
+    async exec(sql) {
+      raw.exec(sql);
+    },
+    async get(sql, ...params) {
+      return raw.prepare(sql).get(...params) || null;
+    },
+    async all(sql, ...params) {
+      return raw.prepare(sql).all(...params);
+    },
+    async run(sql, ...params) {
+      const info = raw.prepare(sql).run(...params);
+      return { changes: info.changes || 0 };
+    },
+    async close() {
+      raw.close();
+    }
+  };
+}
+
+function createPostgresAdapter(connectionString) {
+  const pg = require('pg');
+  // Parse BIGINT (OID 20) as JS Number so timestamps and counts match SQLite
+  pg.types.setTypeParser(20, (val) => (val === null ? null : Number(val)));
+
+  const isLocal = /localhost|127\.0\.0\.1|sslmode=disable/i.test(connectionString);
+  const pool = new pg.Pool({
+    connectionString,
+    ssl: isLocal ? false : { rejectUnauthorized: false },
+    max: 10
+  });
+
+  return {
+    isPostgres: true,
+    pool,
+    async exec(sql) {
+      await pool.query(sql);
+    },
+    async get(sql, ...params) {
+      const res = await pool.query(toPgPlaceholders(sql), params);
+      return res.rows[0] || null;
+    },
+    async all(sql, ...params) {
+      const res = await pool.query(toPgPlaceholders(sql), params);
+      return res.rows;
+    },
+    async run(sql, ...params) {
+      const res = await pool.query(toPgPlaceholders(sql), params);
+      return { changes: res.rowCount || 0 };
+    },
+    async close() {
+      await pool.end();
+    }
+  };
+}
+
+async function createDatabase({ dbPath, databaseUrl } = {}) {
+  const connStr = databaseUrl !== undefined ? databaseUrl : process.env.DATABASE_URL;
+  const usePg = Boolean(connStr && connStr.trim());
+  const db = usePg ? createPostgresAdapter(connStr.trim()) : createSqliteAdapter(dbPath);
+
+  const blobType = usePg ? 'BYTEA' : 'BLOB';
+
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS app_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
       username TEXT UNIQUE NOT NULL,
@@ -20,16 +114,16 @@ function createDatabase(dbPath) {
       avatar_color TEXT NOT NULL,
       avatar_media_id TEXT,
       is_bot INTEGER DEFAULT 0,
-      last_seen_at INTEGER NOT NULL,
-      created_at INTEGER NOT NULL
+      last_seen_at BIGINT NOT NULL,
+      created_at BIGINT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS sessions (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       user_agent TEXT DEFAULT '',
-      created_at INTEGER NOT NULL,
-      expires_at INTEGER NOT NULL
+      created_at BIGINT NOT NULL,
+      expires_at BIGINT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS conversations (
@@ -40,15 +134,15 @@ function createDatabase(dbPath) {
       title TEXT DEFAULT '',
       vanish_mode INTEGER DEFAULT 0,
       created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL
+      created_at BIGINT NOT NULL,
+      updated_at BIGINT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS conversation_members (
       conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       role TEXT DEFAULT 'member',
-      joined_at INTEGER NOT NULL,
+      joined_at BIGINT NOT NULL,
       PRIMARY KEY (conversation_id, user_id)
     );
 
@@ -61,7 +155,8 @@ function createDatabase(dbPath) {
       stored_name TEXT NOT NULL,
       size_bytes INTEGER NOT NULL,
       duration_ms INTEGER DEFAULT 0,
-      created_at INTEGER NOT NULL
+      data ${blobType},
+      created_at BIGINT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS messages (
@@ -75,31 +170,39 @@ function createDatabase(dbPath) {
       reactions_json TEXT DEFAULT '{}',
       is_deleted INTEGER DEFAULT 0,
       is_vanish INTEGER DEFAULT 0,
-      read_at INTEGER,
-      created_at INTEGER NOT NULL
+      read_at BIGINT,
+      created_at BIGINT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS notes (
       id TEXT PRIMARY KEY,
       user_id TEXT UNIQUE NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       text TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
-      expires_at INTEGER NOT NULL
+      created_at BIGINT NOT NULL,
+      expires_at BIGINT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS blocked_users (
       blocker_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       blocked_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      created_at INTEGER NOT NULL,
+      created_at BIGINT NOT NULL,
       PRIMARY KEY (blocker_id, blocked_id)
     );
   `);
 
-  migrateConversationsTable(db);
-  migrateVanishColumns(db);
+  if (!usePg) {
+    await migrateSqliteConversationsTable(db);
+    await migrateSqliteColumns(db);
+    await db.exec('PRAGMA foreign_keys = ON;');
+  } else {
+    await db.exec(`
+      ALTER TABLE conversations ADD COLUMN IF NOT EXISTS vanish_mode INTEGER DEFAULT 0;
+      ALTER TABLE messages ADD COLUMN IF NOT EXISTS is_vanish INTEGER DEFAULT 0;
+      ALTER TABLE media_files ADD COLUMN IF NOT EXISTS data BYTEA;
+    `);
+  }
 
-  db.exec(`
-    PRAGMA foreign_keys = ON;
+  await db.exec(`
     CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
     CREATE INDEX IF NOT EXISTS idx_messages_conv_created ON messages(conversation_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_conversations_users ON conversations(user1_id, user2_id);
@@ -108,18 +211,17 @@ function createDatabase(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_notes_expires ON notes(expires_at);
   `);
 
-  backfillConversationMembers(db);
-  seedAssistantBot(db);
+  await backfillConversationMembers(db);
+  await seedAssistantBot(db);
   return db;
 }
 
-function migrateConversationsTable(db) {
-  const cols = db.prepare('PRAGMA table_info(conversations)').all();
-  const hasIsGroup = cols.some((c) => c.name === 'is_group');
-  if (hasIsGroup) return;
+async function migrateSqliteConversationsTable(db) {
+  const cols = await db.all('PRAGMA table_info(conversations)');
+  if (cols.some((c) => c.name === 'is_group')) return;
 
-  db.exec('PRAGMA foreign_keys = OFF;');
-  db.exec(`
+  await db.exec('PRAGMA foreign_keys = OFF;');
+  await db.exec(`
     BEGIN;
     CREATE TABLE conversations_v2 (
       id TEXT PRIMARY KEY,
@@ -129,8 +231,8 @@ function migrateConversationsTable(db) {
       title TEXT DEFAULT '',
       vanish_mode INTEGER DEFAULT 0,
       created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL
+      created_at BIGINT NOT NULL,
+      updated_at BIGINT NOT NULL
     );
     INSERT INTO conversations_v2 (id, user1_id, user2_id, is_group, title, vanish_mode, created_by, created_at, updated_at)
     SELECT id, user1_id, user2_id, 0, '', 0, user1_id, created_at, updated_at FROM conversations;
@@ -140,40 +242,55 @@ function migrateConversationsTable(db) {
   `);
 }
 
-function migrateVanishColumns(db) {
-  const convCols = db.prepare('PRAGMA table_info(conversations)').all();
+async function migrateSqliteColumns(db) {
+  const convCols = await db.all('PRAGMA table_info(conversations)');
   if (!convCols.some((c) => c.name === 'vanish_mode')) {
-    db.exec('ALTER TABLE conversations ADD COLUMN vanish_mode INTEGER DEFAULT 0;');
+    await db.exec('ALTER TABLE conversations ADD COLUMN vanish_mode INTEGER DEFAULT 0;');
   }
-  const msgCols = db.prepare('PRAGMA table_info(messages)').all();
+  const msgCols = await db.all('PRAGMA table_info(messages)');
   if (!msgCols.some((c) => c.name === 'is_vanish')) {
-    db.exec('ALTER TABLE messages ADD COLUMN is_vanish INTEGER DEFAULT 0;');
+    await db.exec('ALTER TABLE messages ADD COLUMN is_vanish INTEGER DEFAULT 0;');
+  }
+  const mediaCols = await db.all('PRAGMA table_info(media_files)');
+  if (!mediaCols.some((c) => c.name === 'data')) {
+    await db.exec('ALTER TABLE media_files ADD COLUMN data BLOB;');
   }
 }
 
-function backfillConversationMembers(db) {
-  const dms = db.prepare('SELECT id, user1_id, user2_id, created_at FROM conversations WHERE is_group = 0').all();
-  const insert = db.prepare(`
-    INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, role, joined_at)
-    VALUES (?, ?, 'member', ?)
-  `);
+async function backfillConversationMembers(db) {
+  const dms = await db.all('SELECT id, user1_id, user2_id, created_at FROM conversations WHERE is_group = 0');
   for (const c of dms) {
-    if (c.user1_id) insert.run(c.id, c.user1_id, c.created_at);
-    if (c.user2_id) insert.run(c.id, c.user2_id, c.created_at);
+    if (c.user1_id) {
+      await db.run(
+        `INSERT INTO conversation_members (conversation_id, user_id, role, joined_at)
+         VALUES (?, ?, 'member', ?) ON CONFLICT DO NOTHING`,
+        c.id,
+        c.user1_id,
+        c.created_at
+      );
+    }
+    if (c.user2_id) {
+      await db.run(
+        `INSERT INTO conversation_members (conversation_id, user_id, role, joined_at)
+         VALUES (?, ?, 'member', ?) ON CONFLICT DO NOTHING`,
+        c.id,
+        c.user2_id,
+        c.created_at
+      );
+    }
   }
 }
 
-function seedAssistantBot(db) {
-  const existing = db.prepare('SELECT id FROM users WHERE username = ?').get('aura_bot');
+async function seedAssistantBot(db) {
+  const existing = await db.get('SELECT id FROM users WHERE username = ?', 'aura_bot');
   if (existing) return existing.id;
 
   const now = Date.now();
   const botId = crypto.randomUUID();
   const impossibleHash = hashPassword(crypto.randomBytes(32).toString('hex'));
-  db.prepare(`
-    INSERT INTO users (id, username, display_name, email, password_hash, bio, avatar_color, is_bot, last_seen_at, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-  `).run(
+  await db.run(
+    `INSERT INTO users (id, username, display_name, email, password_hash, bio, avatar_color, is_bot, last_seen_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
     botId,
     'aura_bot',
     'Aura Assistant',
@@ -185,6 +302,26 @@ function seedAssistantBot(db) {
     now
   );
   return botId;
+}
+
+async function resolvePersistentSessionSecret(db, secretFilePath, fallbackLoader) {
+  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 32) {
+    return process.env.SESSION_SECRET;
+  }
+  if (!db.isPostgres) {
+    return fallbackLoader(secretFilePath);
+  }
+  const existing = await db.get('SELECT value FROM app_settings WHERE key = ?', 'session_secret');
+  if (existing && existing.value.length >= 32) return existing.value;
+
+  const generated = crypto.randomBytes(32).toString('hex');
+  await db.run(
+    `INSERT INTO app_settings (key, value) VALUES ('session_secret', ?)
+     ON CONFLICT (key) DO NOTHING`,
+    generated
+  );
+  const stored = await db.get('SELECT value FROM app_settings WHERE key = ?', 'session_secret');
+  return stored ? stored.value : generated;
 }
 
 function toPublicUser(row, onlineSet = null) {
@@ -202,75 +339,105 @@ function toPublicUser(row, onlineSet = null) {
   };
 }
 
-function getOrCreateConversation(db, userA, userB) {
+async function getOrCreateConversation(db, userA, userB) {
   const [user1, user2] = userA < userB ? [userA, userB] : [userB, userA];
-  const existing = db
-    .prepare('SELECT * FROM conversations WHERE is_group = 0 AND user1_id = ? AND user2_id = ?')
-    .get(user1, user2);
+  const existing = await db.get(
+    'SELECT * FROM conversations WHERE is_group = 0 AND user1_id = ? AND user2_id = ?',
+    user1,
+    user2
+  );
   if (existing) return existing;
 
   const id = crypto.randomUUID();
   const now = Date.now();
-  db.prepare(`
-    INSERT INTO conversations (id, user1_id, user2_id, is_group, title, created_by, created_at, updated_at)
-    VALUES (?, ?, ?, 0, '', ?, ?, ?)
-  `).run(id, user1, user2, userA, now, now);
+  await db.run(
+    `INSERT INTO conversations (id, user1_id, user2_id, is_group, title, created_by, created_at, updated_at)
+     VALUES (?, ?, ?, 0, '', ?, ?, ?)`,
+    id,
+    user1,
+    user2,
+    userA,
+    now,
+    now
+  );
 
-  const insertMember = db.prepare(`
-    INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, role, joined_at)
-    VALUES (?, ?, 'member', ?)
-  `);
-  insertMember.run(id, user1, now);
-  insertMember.run(id, user2, now);
-  return db.prepare('SELECT * FROM conversations WHERE id = ?').get(id);
+  await db.run(
+    `INSERT INTO conversation_members (conversation_id, user_id, role, joined_at)
+     VALUES (?, ?, 'member', ?) ON CONFLICT DO NOTHING`,
+    id,
+    user1,
+    now
+  );
+  await db.run(
+    `INSERT INTO conversation_members (conversation_id, user_id, role, joined_at)
+     VALUES (?, ?, 'member', ?) ON CONFLICT DO NOTHING`,
+    id,
+    user2,
+    now
+  );
+  return db.get('SELECT * FROM conversations WHERE id = ?', id);
 }
 
-function createGroupConversation(db, creatorId, title, memberIds) {
+async function createGroupConversation(db, creatorId, title, memberIds) {
   const uniqueMembers = Array.from(new Set([creatorId, ...memberIds]));
   const id = crypto.randomUUID();
   const now = Date.now();
-  db.prepare(`
-    INSERT INTO conversations (id, user1_id, user2_id, is_group, title, created_by, created_at, updated_at)
-    VALUES (?, NULL, NULL, 1, ?, ?, ?, ?)
-  `).run(id, title, creatorId, now, now);
+  await db.run(
+    `INSERT INTO conversations (id, user1_id, user2_id, is_group, title, created_by, created_at, updated_at)
+     VALUES (?, NULL, NULL, 1, ?, ?, ?, ?)`,
+    id,
+    title,
+    creatorId,
+    now,
+    now
+  );
 
-  const insertMember = db.prepare(`
-    INSERT INTO conversation_members (conversation_id, user_id, role, joined_at)
-    VALUES (?, ?, ?, ?)
-  `);
   for (const uid of uniqueMembers) {
-    insertMember.run(id, uid, uid === creatorId ? 'admin' : 'member', now);
+    await db.run(
+      `INSERT INTO conversation_members (conversation_id, user_id, role, joined_at)
+       VALUES (?, ?, ?, ?)`,
+      id,
+      uid,
+      uid === creatorId ? 'admin' : 'member',
+      now
+    );
   }
-  return db.prepare('SELECT * FROM conversations WHERE id = ?').get(id);
+  return db.get('SELECT * FROM conversations WHERE id = ?', id);
 }
 
-function getConversationMemberIds(db, conversationId) {
-  const rows = db.prepare('SELECT user_id FROM conversation_members WHERE conversation_id = ?').all(conversationId);
+async function getConversationMemberIds(db, conversationId) {
+  const rows = await db.all('SELECT user_id FROM conversation_members WHERE conversation_id = ?', conversationId);
   if (rows.length > 0) return rows.map((r) => r.user_id);
-  const conv = db.prepare('SELECT user1_id, user2_id FROM conversations WHERE id = ?').get(conversationId);
+  const conv = await db.get('SELECT user1_id, user2_id FROM conversations WHERE id = ?', conversationId);
   if (!conv) return [];
   return [conv.user1_id, conv.user2_id].filter(Boolean);
 }
 
-function isConversationParticipant(db, conv, userId) {
+async function isConversationParticipant(db, conv, userId) {
   if (!conv || !userId) return false;
   if (conv.user1_id === userId || conv.user2_id === userId) return true;
-  const row = db
-    .prepare('SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?')
-    .get(conv.id, userId);
+  const row = await db.get(
+    'SELECT 1 AS ok FROM conversation_members WHERE conversation_id = ? AND user_id = ?',
+    conv.id,
+    userId
+  );
   return Boolean(row);
 }
 
-function getBlockState(db, userA, userB) {
+async function getBlockState(db, userA, userB) {
   if (!userA || !userB || userA === userB) {
     return { blockedByMe: false, blockedMe: false, anyBlocked: false };
   }
-  const byMe = db
-    .prepare('SELECT 1 FROM blocked_users WHERE blocker_id = ? AND blocked_id = ?')
-    .get(userA, userB);
-  const byOther = db
-    .prepare('SELECT 1 FROM blocked_users WHERE blocker_id = ? AND blocked_id = ?')
-    .get(userB, userA);
+  const byMe = await db.get(
+    'SELECT 1 AS ok FROM blocked_users WHERE blocker_id = ? AND blocked_id = ?',
+    userA,
+    userB
+  );
+  const byOther = await db.get(
+    'SELECT 1 AS ok FROM blocked_users WHERE blocker_id = ? AND blocked_id = ?',
+    userB,
+    userA
+  );
   return {
     blockedByMe: Boolean(byMe),
     blockedMe: Boolean(byOther),
@@ -278,7 +445,7 @@ function getBlockState(db, userA, userB) {
   };
 }
 
-function formatMessageRow(db, row) {
+async function formatMessageRow(db, row) {
   if (!row) return null;
   let reactions = {};
   try {
@@ -289,12 +456,13 @@ function formatMessageRow(db, row) {
 
   let replyTo = null;
   if (row.reply_to_id) {
-    const parent = db.prepare(`
-      SELECT m.id, m.type, m.body, m.is_deleted, u.username AS sender_username, u.display_name AS sender_display_name
-      FROM messages m
-      JOIN users u ON u.id = m.sender_id
-      WHERE m.id = ?
-    `).get(row.reply_to_id);
+    const parent = await db.get(
+      `SELECT m.id, m.type, m.body, m.is_deleted, u.username AS sender_username, u.display_name AS sender_display_name
+       FROM messages m
+       JOIN users u ON u.id = m.sender_id
+       WHERE m.id = ?`,
+      row.reply_to_id
+    );
     if (parent) {
       replyTo = {
         id: parent.id,
@@ -308,7 +476,10 @@ function formatMessageRow(db, row) {
 
   let media = null;
   if (!row.is_deleted && row.media_id) {
-    const mediaRow = db.prepare('SELECT id, kind, mime_type, size_bytes, duration_ms FROM media_files WHERE id = ?').get(row.media_id);
+    const mediaRow = await db.get(
+      'SELECT id, kind, mime_type, size_bytes, duration_ms FROM media_files WHERE id = ?',
+      row.media_id
+    );
     if (mediaRow) {
       media = {
         id: mediaRow.id,
@@ -321,7 +492,10 @@ function formatMessageRow(db, row) {
     }
   }
 
-  const senderRow = db.prepare('SELECT id, username, display_name, avatar_color, avatar_media_id FROM users WHERE id = ?').get(row.sender_id);
+  const senderRow = await db.get(
+    'SELECT id, username, display_name, avatar_color, avatar_media_id FROM users WHERE id = ?',
+    row.sender_id
+  );
 
   return {
     id: row.id,
@@ -350,6 +524,7 @@ function formatMessageRow(db, row) {
 
 module.exports = {
   createDatabase,
+  resolvePersistentSessionSecret,
   toPublicUser,
   getOrCreateConversation,
   createGroupConversation,

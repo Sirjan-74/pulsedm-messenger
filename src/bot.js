@@ -18,9 +18,9 @@ function generateChimeWavBuffer() {
   buffer.writeUInt32LE(36 + dataSize, 4);
   buffer.write('WAVE', 8);
   buffer.write('fmt ', 12);
-  buffer.writeUInt32LE(16, 16); // PCM
-  buffer.writeUInt16LE(1, 20);  // AudioFormat = 1
-  buffer.writeUInt16LE(1, 22);  // Mono
+  buffer.writeUInt32LE(16, 16);
+  buffer.writeUInt16LE(1, 20);
+  buffer.writeUInt16LE(1, 22);
   buffer.writeUInt32LE(sampleRate, 24);
   buffer.writeUInt32LE(sampleRate * 2, 28);
   buffer.writeUInt16LE(2, 32);
@@ -28,7 +28,7 @@ function generateChimeWavBuffer() {
   buffer.write('data', 36);
   buffer.writeUInt32LE(dataSize, 40);
 
-  const notes = [523.25, 659.25, 783.99, 1046.5]; // C5 E5 G5 C6
+  const notes = [523.25, 659.25, 783.99, 1046.5];
   const noteSamples = Math.floor(numSamples / notes.length);
 
   for (let i = 0; i < numSamples; i += 1) {
@@ -43,35 +43,54 @@ function generateChimeWavBuffer() {
   return { buffer, durationMs: Math.round(durationSec * 1000) };
 }
 
-function sendWelcomeFromBot({ db, userId, emitToUser }) {
-  const bot = db.prepare('SELECT id FROM users WHERE username = ?').get('aura_bot');
+async function sendWelcomeFromBot({ db, userId, emitToUser }) {
+  const bot = await db.get('SELECT id FROM users WHERE username = ?', 'aura_bot');
   if (!bot || bot.id === userId) return;
 
   const [u1, u2] = bot.id < userId ? [bot.id, userId] : [userId, bot.id];
-  let conv = db.prepare('SELECT * FROM conversations WHERE user1_id = ? AND user2_id = ?').get(u1, u2);
+  let conv = await db.get('SELECT * FROM conversations WHERE is_group = 0 AND user1_id = ? AND user2_id = ?', u1, u2);
   const now = Date.now();
   if (!conv) {
     const convId = crypto.randomUUID();
-    db.prepare('INSERT INTO conversations (id, user1_id, user2_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
-      .run(convId, u1, u2, now, now);
-    conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(convId);
+    await db.run(
+      'INSERT INTO conversations (id, user1_id, user2_id, is_group, title, created_by, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?, ?)',
+      convId,
+      u1,
+      u2,
+      '',
+      bot.id,
+      now,
+      now
+    );
+    await db.run(
+      `INSERT INTO conversation_members (conversation_id, user_id, role, joined_at) VALUES (?, ?, 'member', ?) ON CONFLICT DO NOTHING`,
+      convId,
+      u1,
+      now
+    );
+    await db.run(
+      `INSERT INTO conversation_members (conversation_id, user_id, role, joined_at) VALUES (?, ?, 'member', ?) ON CONFLICT DO NOTHING`,
+      convId,
+      u2,
+      now
+    );
+    conv = await db.get('SELECT * FROM conversations WHERE id = ?', convId);
   }
 
   const msgId = crypto.randomUUID();
-  db.prepare(`
-    INSERT INTO messages (id, conversation_id, sender_id, type, body, created_at)
-    VALUES (?, ?, ?, 'text', ?, ?)
-  `).run(
+  await db.run(
+    `INSERT INTO messages (id, conversation_id, sender_id, type, body, created_at)
+     VALUES (?, ?, ?, 'text', ?, ?)`,
     msgId,
     conv.id,
     bot.id,
-    'Welcome to PulseDM! Send me text, drop an image, or hold the mic to send a voice note. You can also search for other registered users to chat live.',
+    'Welcome to PulseDM! Send me text, drop an image, or hold the mic to send a voice note. Use "Copy Invite Link" to add friends!',
     now
   );
 
   if (emitToUser) {
-    const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(msgId);
-    emitToUser(userId, { type: 'message:new', message: formatMessageRow(db, row) });
+    const row = await db.get('SELECT * FROM messages WHERE id = ?', msgId);
+    emitToUser(userId, { type: 'message:new', message: await formatMessageRow(db, row) });
   }
 }
 
@@ -87,64 +106,88 @@ function scheduleBotReply({ db, uploadDir, conversation, incomingMessage, recipi
     });
   }, 150);
 
-  setTimeout(() => {
-    emitToUser(recipientUserId, {
-      type: 'typing',
-      conversationId: conversation.id,
-      userId: botUserId,
-      isTyping: false
-    });
+  setTimeout(async () => {
+    try {
+      emitToUser(recipientUserId, {
+        type: 'typing',
+        conversationId: conversation.id,
+        userId: botUserId,
+        isTyping: false
+      });
 
-    const now = Date.now();
-    let replyText = '';
-    const lower = (incomingMessage.body || '').toLowerCase();
+      const now = Date.now();
+      let replyText = '';
+      const lower = (incomingMessage.body || '').toLowerCase();
 
-    if (incomingMessage.type === 'image') {
-      replyText = incomingMessage.body
-        ? `Got your photo ("${incomingMessage.body}")! Click any photo in chat to open the full-screen viewer.`
-        : 'Photo received safely! Only participants in this conversation can access this media file.';
-    } else if (incomingMessage.type === 'audio') {
-      replyText = 'Voice note received! Here is a sample voice chime back so you can test incoming audio playback:';
-    } else if (lower.includes('voice') || lower.includes('audio') || lower.includes('sound')) {
-      replyText = 'Sending you a demo voice note right now!';
-    } else if (lower.includes('help') || lower.includes('feature')) {
-      replyText = 'Try: 1) Double-click or click the emoji icon on any message to react, 2) Paste or drag-drop an image, 3) Record a live voice note with the microphone button, 4) Open another browser profile to chat with another user in real time!';
-    } else {
-      replyText = `Echo from Aura: "${incomingMessage.body}" — double-tap or hover any bubble to react or reply!`;
-    }
+      if (incomingMessage.type === 'image') {
+        replyText = incomingMessage.body
+          ? `Got your photo ("${incomingMessage.body}")! Click any photo in chat to open the full-screen viewer.`
+          : 'Photo received safely! Only participants in this conversation can access this media file.';
+      } else if (incomingMessage.type === 'audio') {
+        replyText = 'Voice note received! Here is a sample voice chime back so you can test incoming audio playback:';
+      } else if (lower.includes('voice') || lower.includes('audio') || lower.includes('sound')) {
+        replyText = 'Sending you a demo voice note right now!';
+      } else if (lower.includes('help') || lower.includes('feature')) {
+        replyText = 'Try: 1) Double-tap or hover any bubble to react/reply, 2) Share a 24h Note, 3) Drop an image or record a voice note, 4) Toggle Vanish Mode or start an Audio/Video call!';
+      } else {
+        replyText = `Echo from Aura: "${incomingMessage.body}" — double-tap or hover any bubble to react or reply!`;
+      }
 
-    const msgId = crypto.randomUUID();
-    db.prepare(`
-      INSERT INTO messages (id, conversation_id, sender_id, type, body, created_at)
-      VALUES (?, ?, ?, 'text', ?, ?)
-    `).run(msgId, conversation.id, botUserId, replyText, now);
-    db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(now, conversation.id);
+      const msgId = crypto.randomUUID();
+      await db.run(
+        `INSERT INTO messages (id, conversation_id, sender_id, type, body, created_at)
+         VALUES (?, ?, ?, 'text', ?, ?)`,
+        msgId,
+        conversation.id,
+        botUserId,
+        replyText,
+        now
+      );
+      await db.run('UPDATE conversations SET updated_at = ? WHERE id = ?', now, conversation.id);
 
-    const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(msgId);
-    emitToUser(recipientUserId, { type: 'message:new', message: formatMessageRow(db, row) });
+      const row = await db.get('SELECT * FROM messages WHERE id = ?', msgId);
+      emitToUser(recipientUserId, { type: 'message:new', message: await formatMessageRow(db, row) });
 
-    if (incomingMessage.type === 'audio' || lower.includes('voice') || lower.includes('audio')) {
-      const { buffer, durationMs } = generateChimeWavBuffer();
-      const mediaId = crypto.randomUUID();
-      const storedName = `${mediaId}.wav`;
-      fs.mkdirSync(uploadDir, { recursive: true });
-      fs.writeFileSync(path.join(uploadDir, storedName), buffer);
+      if (incomingMessage.type === 'audio' || lower.includes('voice') || lower.includes('audio')) {
+        const { buffer, durationMs } = generateChimeWavBuffer();
+        const mediaId = crypto.randomUUID();
+        const storedName = `${mediaId}.wav`;
+        if (!db.isPostgres) {
+          fs.mkdirSync(uploadDir, { recursive: true });
+          fs.writeFileSync(path.join(uploadDir, storedName), buffer);
+        }
 
-      const audioTime = Date.now();
-      db.prepare(`
-        INSERT INTO media_files (id, uploader_id, conversation_id, kind, mime_type, stored_name, size_bytes, duration_ms, created_at)
-        VALUES (?, ?, ?, 'audio', 'audio/wav', ?, ?, ?, ?)
-      `).run(mediaId, botUserId, conversation.id, storedName, buffer.length, durationMs, audioTime);
+        const audioTime = Date.now();
+        await db.run(
+          `INSERT INTO media_files (id, uploader_id, conversation_id, kind, mime_type, stored_name, size_bytes, duration_ms, data, created_at)
+           VALUES (?, ?, ?, 'audio', 'audio/wav', ?, ?, ?, ?, ?)`,
+          mediaId,
+          botUserId,
+          conversation.id,
+          storedName,
+          buffer.length,
+          durationMs,
+          db.isPostgres ? buffer : null,
+          audioTime
+        );
 
-      const audioMsgId = crypto.randomUUID();
-      db.prepare(`
-        INSERT INTO messages (id, conversation_id, sender_id, type, body, media_id, created_at)
-        VALUES (?, ?, ?, 'audio', '', ?, ?)
-      `).run(audioMsgId, conversation.id, botUserId, mediaId, audioTime);
-      db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(audioTime, conversation.id);
+        const audioMsgId = crypto.randomUUID();
+        await db.run(
+          `INSERT INTO messages (id, conversation_id, sender_id, type, body, media_id, created_at)
+           VALUES (?, ?, ?, 'audio', '', ?, ?)`,
+          audioMsgId,
+          conversation.id,
+          botUserId,
+          mediaId,
+          audioTime
+        );
+        await db.run('UPDATE conversations SET updated_at = ? WHERE id = ?', audioTime, conversation.id);
 
-      const audioRow = db.prepare('SELECT * FROM messages WHERE id = ?').get(audioMsgId);
-      emitToUser(recipientUserId, { type: 'message:new', message: formatMessageRow(db, audioRow) });
+        const audioRow = await db.get('SELECT * FROM messages WHERE id = ?', audioMsgId);
+        emitToUser(recipientUserId, { type: 'message:new', message: await formatMessageRow(db, audioRow) });
+      }
+    } catch {
+      // ignore if db closed during test teardown
     }
   }, 500);
 }
@@ -153,4 +196,3 @@ module.exports = {
   sendWelcomeFromBot,
   scheduleBotReply
 };
-

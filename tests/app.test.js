@@ -63,10 +63,11 @@ function makeMinimalWavBuffer() {
 
 before(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'instadm-test-'));
-  appCtx = createApp({
+  appCtx = await createApp({
     dbPath: path.join(tmpDir, 'test.db'),
     uploadDir: path.join(tmpDir, 'uploads'),
     secretFilePath: path.join(tmpDir, '.secret'),
+    databaseUrl: '',
     disableRateLimit: true
   });
   await new Promise((resolve) => {
@@ -77,8 +78,8 @@ before(async () => {
   wsUrl = `ws://127.0.0.1:${addr.port}/ws`;
 });
 
-after(() => {
-  appCtx.close();
+after(async () => {
+  await appCtx.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 

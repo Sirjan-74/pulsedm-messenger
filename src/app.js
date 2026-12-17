@@ -11,6 +11,7 @@ const { WebSocketServer } = require('ws');
 
 const {
   createDatabase,
+  resolvePersistentSessionSecret,
   toPublicUser,
   getOrCreateConversation,
   createGroupConversation,
@@ -50,7 +51,9 @@ function parseCookies(cookieHeader) {
   return result;
 }
 
-function createApp(options = {}) {
+const asyncHandler = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+
+async function createApp(options = {}) {
   const rootDir = options.rootDir || path.resolve(__dirname, '..');
   const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(rootDir, 'data');
   const dbPath = options.dbPath || process.env.DB_PATH || path.join(dataDir, 'instadm.db');
@@ -58,9 +61,14 @@ function createApp(options = {}) {
   const secretFilePath = options.secretFilePath || path.join(dataDir, '.session_secret');
   const publicDir = options.publicDir || path.join(rootDir, 'public');
 
-  fs.mkdirSync(uploadDir, { recursive: true });
-  const secret = loadSessionSecret(secretFilePath);
-  const db = createDatabase(dbPath);
+  const db = await createDatabase({
+    dbPath,
+    databaseUrl: options.databaseUrl !== undefined ? options.databaseUrl : process.env.DATABASE_URL
+  });
+  if (!db.isPostgres) {
+    fs.mkdirSync(uploadDir, { recursive: true });
+  }
+  const secret = await resolvePersistentSessionSecret(db, secretFilePath, loadSessionSecret);
 
   const app = express();
   app.set('trust proxy', 1);
@@ -89,8 +97,8 @@ function createApp(options = {}) {
     }
   }
 
-  function emitToConversation(conversationId, payload, excludeUserId = null) {
-    const memberIds = getConversationMemberIds(db, conversationId);
+  async function emitToConversation(conversationId, payload, excludeUserId = null) {
+    const memberIds = await getConversationMemberIds(db, conversationId);
     for (const uid of memberIds) {
       if (uid !== excludeUserId) {
         emitToUser(uid, payload);
@@ -107,13 +115,15 @@ function createApp(options = {}) {
     }
   }
 
-  function broadcastPresence(userId, isOnline) {
-    const peers = db.prepare(`
-      SELECT DISTINCT cm2.user_id
-      FROM conversation_members cm1
-      JOIN conversation_members cm2 ON cm1.conversation_id = cm2.conversation_id
-      WHERE cm1.user_id = ? AND cm2.user_id != ?
-    `).all(userId, userId);
+  async function broadcastPresence(userId, isOnline) {
+    const peers = await db.all(
+      `SELECT DISTINCT cm2.user_id
+       FROM conversation_members cm1
+       JOIN conversation_members cm2 ON cm1.conversation_id = cm2.conversation_id
+       WHERE cm1.user_id = ? AND cm2.user_id != ?`,
+      userId,
+      userId
+    );
 
     for (const p of peers) {
       emitToUser(p.user_id, {
@@ -125,30 +135,34 @@ function createApp(options = {}) {
     }
   }
 
-  function buildConversationSummary(conv, currentUserId, onlineIds) {
-    const memberIds = getConversationMemberIds(db, conv.id);
-    const members = memberIds
-      .map((id) => db.prepare('SELECT * FROM users WHERE id = ?').get(id))
-      .filter(Boolean)
-      .map((u) => toPublicUser(u, onlineIds));
+  async function buildConversationSummary(conv, currentUserId, onlineIds) {
+    const memberIds = await getConversationMemberIds(db, conv.id);
+    const members = [];
+    for (const id of memberIds) {
+      const u = await db.get('SELECT * FROM users WHERE id = ?', id);
+      if (u) members.push(toPublicUser(u, onlineIds));
+    }
 
     const otherMembers = members.filter((m) => m.id !== currentUserId);
     const otherUser = conv.is_group ? null : (otherMembers[0] || members[0] || null);
 
-    const lastRow = db.prepare(`
-      SELECT * FROM messages
-      WHERE conversation_id = ?
-      ORDER BY created_at DESC
-      LIMIT 1
-    `).get(conv.id);
+    const lastRow = await db.get(
+      `SELECT * FROM messages
+       WHERE conversation_id = ?
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      conv.id
+    );
 
-    const unread = db.prepare(`
-      SELECT COUNT(*) AS count FROM messages
-      WHERE conversation_id = ? AND sender_id != ? AND read_at IS NULL AND is_deleted = 0
-    `).get(conv.id, currentUserId);
+    const unread = await db.get(
+      `SELECT COUNT(*) AS count FROM messages
+       WHERE conversation_id = ? AND sender_id != ? AND read_at IS NULL AND is_deleted = 0`,
+      conv.id,
+      currentUserId
+    );
 
     const blockState = !conv.is_group && otherUser
-      ? getBlockState(db, currentUserId, otherUser.id)
+      ? await getBlockState(db, currentUserId, otherUser.id)
       : { blockedByMe: false, blockedMe: false, anyBlocked: false };
 
     return {
@@ -160,32 +174,35 @@ function createApp(options = {}) {
       avatarColor: conv.is_group ? pickAvatarColor(conv.id) : (otherUser?.avatarColor || pickAvatarColor(conv.id)),
       members,
       otherUser,
-      lastMessage: lastRow ? formatMessageRow(db, lastRow) : null,
-      unreadCount: unread ? unread.count : 0,
+      lastMessage: lastRow ? await formatMessageRow(db, lastRow) : null,
+      unreadCount: Number(unread?.count || 0),
       updatedAt: conv.updated_at
     };
   }
 
-  function purgeSeenVanishMessages(conversationId) {
-    const vanishRows = db.prepare(`
-      SELECT id, media_id FROM messages
-      WHERE conversation_id = ? AND is_vanish = 1 AND read_at IS NOT NULL
-    `).all(conversationId);
+  async function purgeSeenVanishMessages(conversationId) {
+    const vanishRows = await db.all(
+      `SELECT id, media_id FROM messages
+       WHERE conversation_id = ? AND is_vanish = 1 AND read_at IS NOT NULL`,
+      conversationId
+    );
     if (vanishRows.length === 0) return [];
 
     const clearedIds = vanishRows.map((r) => r.id);
     for (const r of vanishRows) {
       if (r.media_id) {
-        const media = db.prepare('SELECT id, stored_name FROM media_files WHERE id = ?').get(r.media_id);
+        const media = await db.get('SELECT id, stored_name FROM media_files WHERE id = ?', r.media_id);
         if (media) {
-          fs.rmSync(path.join(uploadDir, media.stored_name), { force: true });
-          db.prepare('DELETE FROM media_files WHERE id = ?').run(media.id);
+          if (!db.isPostgres) {
+            fs.rmSync(path.join(uploadDir, media.stored_name), { force: true });
+          }
+          await db.run('DELETE FROM media_files WHERE id = ?', media.id);
         }
       }
-      db.prepare('DELETE FROM messages WHERE id = ?').run(r.id);
+      await db.run('DELETE FROM messages WHERE id = ?', r.id);
     }
 
-    emitToConversation(conversationId, {
+    await emitToConversation(conversationId, {
       type: 'vanish:cleared',
       conversationId,
       messageIds: clearedIds
@@ -193,20 +210,21 @@ function createApp(options = {}) {
     return clearedIds;
   }
 
-  function resolveSessionUser(rawToken) {
+  async function resolveSessionUser(rawToken) {
     const sessionId = verifySessionToken(rawToken, secret);
     if (!sessionId) return null;
     const now = Date.now();
-    const row = db.prepare(`
-      SELECT s.id AS session_id, s.expires_at, u.*
-      FROM sessions s
-      JOIN users u ON u.id = s.user_id
-      WHERE s.id = ?
-    `).get(sessionId);
+    const row = await db.get(
+      `SELECT s.id AS session_id, s.expires_at, u.*
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.id = ?`,
+      sessionId
+    );
 
     if (!row) return null;
     if (row.expires_at < now) {
-      db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
+      await db.run('DELETE FROM sessions WHERE id = ?', sessionId);
       return null;
     }
     return {
@@ -226,15 +244,20 @@ function createApp(options = {}) {
     });
   }
 
-  function createSessionForUser(req, res, userId) {
+  async function createSessionForUser(req, res, userId) {
     const sessionId = crypto.randomBytes(32).toString('hex');
     const now = Date.now();
     const expiresAt = now + SESSION_TTL_MS;
     const ua = String(req.headers['user-agent'] || '').slice(0, 200);
-    db.prepare(`
-      INSERT INTO sessions (id, user_id, user_agent, created_at, expires_at)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(sessionId, userId, ua, now, expiresAt);
+    await db.run(
+      `INSERT INTO sessions (id, user_id, user_agent, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?)`,
+      sessionId,
+      userId,
+      ua,
+      now,
+      expiresAt
+    );
     setSessionCookie(req, res, sessionId);
     return sessionId;
   }
@@ -261,7 +284,11 @@ function createApp(options = {}) {
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, uptime: Math.round(process.uptime()) });
+    res.json({
+      ok: true,
+      storage: db.isPostgres ? 'postgres' : 'sqlite',
+      uptime: Math.round(process.uptime())
+    });
   });
 
   // CSRF protection: enforce X-Requested-With header on state-changing /api requests
@@ -289,19 +316,19 @@ function createApp(options = {}) {
     limits: { fileSize: 15 * 1024 * 1024 }
   });
 
-  function requireAuth(req, res, next) {
-    const resolved = resolveSessionUser(req.cookies[COOKIE_NAME]);
+  const requireAuth = asyncHandler(async (req, res, next) => {
+    const resolved = await resolveSessionUser(req.cookies[COOKIE_NAME]);
     if (!resolved) {
       return res.status(401).json({ error: 'Authentication required.' });
     }
     req.user = resolved.user;
     req.sessionId = resolved.sessionId;
     return next();
-  }
+  });
 
   // --- AUTH ROUTES ---
 
-  app.post('/api/auth/signup', authLimiter, (req, res) => {
+  app.post('/api/auth/signup', authLimiter, asyncHandler(async (req, res) => {
     const username = validateUsername(req.body?.username);
     const email = validateEmail(req.body?.email);
     const displayName = typeof req.body?.displayName === 'string' ? req.body.displayName.trim() : '';
@@ -322,9 +349,11 @@ function createApp(options = {}) {
       return res.status(400).json({ error: passwordErr });
     }
 
-    const existingUser = db
-      .prepare('SELECT id FROM users WHERE username = ? OR email = ?')
-      .get(username, email);
+    const existingUser = await db.get(
+      'SELECT id FROM users WHERE username = ? OR email = ?',
+      username,
+      email
+    );
     if (existingUser) {
       return res.status(409).json({ error: 'Username or email is already registered.' });
     }
@@ -334,24 +363,32 @@ function createApp(options = {}) {
     const passwordHash = hashPassword(req.body.password);
     const avatarColor = pickAvatarColor(username);
 
-    db.prepare(`
-      INSERT INTO users (id, username, display_name, email, password_hash, bio, avatar_color, is_bot, last_seen_at, created_at)
-      VALUES (?, ?, ?, ?, ?, '', ?, 0, ?, ?)
-    `).run(userId, username, displayName, email, passwordHash, avatarColor, now, now);
+    await db.run(
+      `INSERT INTO users (id, username, display_name, email, password_hash, bio, avatar_color, is_bot, last_seen_at, created_at)
+       VALUES (?, ?, ?, ?, ?, '', ?, 0, ?, ?)`,
+      userId,
+      username,
+      displayName,
+      email,
+      passwordHash,
+      avatarColor,
+      now,
+      now
+    );
 
-    createSessionForUser(req, res, userId);
-    sendWelcomeFromBot({ db, userId, emitToUser });
+    await createSessionForUser(req, res, userId);
+    await sendWelcomeFromBot({ db, userId, emitToUser });
 
-    const created = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+    const created = await db.get('SELECT * FROM users WHERE id = ?', userId);
     return res.status(201).json({
       user: {
         ...toPublicUser(created, getOnlineUserIds()),
         email: created.email
       }
     });
-  });
+  }));
 
-  app.post('/api/auth/login', authLimiter, (req, res) => {
+  app.post('/api/auth/login', authLimiter, asyncHandler(async (req, res) => {
     let identifier = typeof req.body?.identifier === 'string' ? req.body.identifier.trim().toLowerCase() : '';
     if (identifier.startsWith('@') && !identifier.includes('@', 1)) {
       identifier = identifier.slice(1);
@@ -362,17 +399,19 @@ function createApp(options = {}) {
       return res.status(400).json({ error: 'Username/email and password are required.' });
     }
 
-    const user = db
-      .prepare('SELECT * FROM users WHERE (username = ? OR email = ?) AND is_bot = 0')
-      .get(identifier, identifier);
+    const user = await db.get(
+      'SELECT * FROM users WHERE (username = ? OR email = ?) AND is_bot = 0',
+      identifier,
+      identifier
+    );
 
     if (!user || !verifyPassword(password, user.password_hash)) {
       return res.status(401).json({ error: 'Invalid credentials.' });
     }
 
     const now = Date.now();
-    db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(now, user.id);
-    createSessionForUser(req, res, user.id);
+    await db.run('UPDATE users SET last_seen_at = ? WHERE id = ?', now, user.id);
+    await createSessionForUser(req, res, user.id);
 
     return res.json({
       user: {
@@ -380,19 +419,19 @@ function createApp(options = {}) {
         email: user.email
       }
     });
-  });
+  }));
 
-  app.post('/api/auth/logout', (req, res) => {
-    const resolved = resolveSessionUser(req.cookies[COOKIE_NAME]);
+  app.post('/api/auth/logout', asyncHandler(async (req, res) => {
+    const resolved = await resolveSessionUser(req.cookies[COOKIE_NAME]);
     if (resolved) {
-      db.prepare('DELETE FROM sessions WHERE id = ?').run(resolved.sessionId);
+      await db.run('DELETE FROM sessions WHERE id = ?', resolved.sessionId);
     }
     res.clearCookie(COOKIE_NAME, { path: '/' });
     return res.json({ ok: true });
-  });
+  }));
 
-  app.post('/api/auth/logout-all', requireAuth, (req, res) => {
-    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(req.user.id);
+  app.post('/api/auth/logout-all', requireAuth, asyncHandler(async (req, res) => {
+    await db.run('DELETE FROM sessions WHERE user_id = ?', req.user.id);
     const sockets = userSockets.get(req.user.id);
     if (sockets) {
       for (const ws of sockets) {
@@ -402,7 +441,7 @@ function createApp(options = {}) {
     }
     res.clearCookie(COOKIE_NAME, { path: '/' });
     return res.json({ ok: true });
-  });
+  }));
 
   app.get('/api/auth/me', requireAuth, (req, res) => {
     return res.json({
@@ -415,7 +454,7 @@ function createApp(options = {}) {
 
   // --- PROFILE ROUTES ---
 
-  app.patch('/api/profile', requireAuth, (req, res) => {
+  app.patch('/api/profile', requireAuth, asyncHandler(async (req, res) => {
     const displayName = typeof req.body?.displayName === 'string' ? req.body.displayName.trim() : req.user.display_name;
     const bio = typeof req.body?.bio === 'string' ? req.body.bio.trim() : req.user.bio;
 
@@ -426,17 +465,17 @@ function createApp(options = {}) {
       return res.status(400).json({ error: 'Bio must be 160 characters or fewer.' });
     }
 
-    db.prepare('UPDATE users SET display_name = ?, bio = ? WHERE id = ?').run(displayName, bio, req.user.id);
-    const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+    await db.run('UPDATE users SET display_name = ?, bio = ? WHERE id = ?', displayName, bio, req.user.id);
+    const updated = await db.get('SELECT * FROM users WHERE id = ?', req.user.id);
     return res.json({
       user: {
         ...toPublicUser(updated, getOnlineUserIds()),
         email: updated.email
       }
     });
-  });
+  }));
 
-  app.post('/api/profile/password', requireAuth, (req, res) => {
+  app.post('/api/profile/password', requireAuth, asyncHandler(async (req, res) => {
     const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
     const newPassword = req.body?.newPassword;
     const err = validatePassword(newPassword);
@@ -447,13 +486,12 @@ function createApp(options = {}) {
     }
 
     const newHash = hashPassword(newPassword);
-    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(newHash, req.user.id);
-    // Keep only current session active after password change
-    db.prepare('DELETE FROM sessions WHERE user_id = ? AND id != ?').run(req.user.id, req.sessionId);
+    await db.run('UPDATE users SET password_hash = ? WHERE id = ?', newHash, req.user.id);
+    await db.run('DELETE FROM sessions WHERE user_id = ? AND id != ?', req.user.id, req.sessionId);
     return res.json({ ok: true });
-  });
+  }));
 
-  app.post('/api/profile/avatar', requireAuth, uploadMemory.single('avatar'), (req, res) => {
+  app.post('/api/profile/avatar', requireAuth, uploadMemory.single('avatar'), asyncHandler(async (req, res) => {
     if (!req.file || !req.file.buffer) {
       return res.status(400).json({ error: 'No image file provided.' });
     }
@@ -467,46 +505,60 @@ function createApp(options = {}) {
 
     const mediaId = crypto.randomUUID();
     const storedName = `${mediaId}${inspected.ext}`;
-    fs.writeFileSync(path.join(uploadDir, storedName), req.file.buffer);
+    if (!db.isPostgres) {
+      fs.writeFileSync(path.join(uploadDir, storedName), req.file.buffer);
+    }
 
     const now = Date.now();
-    db.prepare(`
-      INSERT INTO media_files (id, uploader_id, conversation_id, kind, mime_type, stored_name, size_bytes, duration_ms, created_at)
-      VALUES (?, ?, NULL, 'avatar', ?, ?, ?, 0, ?)
-    `).run(mediaId, req.user.id, inspected.mime, storedName, req.file.buffer.length, now);
+    await db.run(
+      `INSERT INTO media_files (id, uploader_id, conversation_id, kind, mime_type, stored_name, size_bytes, duration_ms, data, created_at)
+       VALUES (?, ?, NULL, 'avatar', ?, ?, ?, 0, ?, ?)`,
+      mediaId,
+      req.user.id,
+      inspected.mime,
+      storedName,
+      req.file.buffer.length,
+      db.isPostgres ? req.file.buffer : null,
+      now
+    );
 
     const oldAvatarId = req.user.avatar_media_id;
-    db.prepare('UPDATE users SET avatar_media_id = ? WHERE id = ?').run(mediaId, req.user.id);
+    await db.run('UPDATE users SET avatar_media_id = ? WHERE id = ?', mediaId, req.user.id);
     if (oldAvatarId) {
-      const oldRow = db.prepare('SELECT stored_name FROM media_files WHERE id = ?').get(oldAvatarId);
+      const oldRow = await db.get('SELECT stored_name FROM media_files WHERE id = ?', oldAvatarId);
       if (oldRow) {
-        fs.rmSync(path.join(uploadDir, oldRow.stored_name), { force: true });
-        db.prepare('DELETE FROM media_files WHERE id = ?').run(oldAvatarId);
+        if (!db.isPostgres) {
+          fs.rmSync(path.join(uploadDir, oldRow.stored_name), { force: true });
+        }
+        await db.run('DELETE FROM media_files WHERE id = ?', oldAvatarId);
       }
     }
 
-    const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+    const updated = await db.get('SELECT * FROM users WHERE id = ?', req.user.id);
     return res.json({
       user: {
         ...toPublicUser(updated, getOnlineUserIds()),
         email: updated.email
       }
     });
-  });
+  }));
 
   // --- NOTES (24-Hour Instagram Inbox Statuses) ---
 
-  app.get('/api/notes', requireAuth, (req, res) => {
+  app.get('/api/notes', requireAuth, asyncHandler(async (req, res) => {
     const now = Date.now();
-    db.prepare('DELETE FROM notes WHERE expires_at <= ?').run(now);
-    const rows = db.prepare(`
-      SELECT n.id, n.user_id, n.text, n.created_at, n.expires_at, u.*
-      FROM notes n
-      JOIN users u ON u.id = n.user_id
-      WHERE n.expires_at > ?
-      ORDER BY CASE WHEN n.user_id = ? THEN 0 ELSE 1 END, n.created_at DESC
-      LIMIT 40
-    `).all(now, req.user.id);
+    await db.run('DELETE FROM notes WHERE expires_at <= ?', now);
+    const rows = await db.all(
+      `SELECT n.id, n.user_id, n.text, n.created_at, n.expires_at,
+              u.username, u.display_name, u.bio, u.avatar_color, u.avatar_media_id, u.is_bot, u.last_seen_at
+       FROM notes n
+       JOIN users u ON u.id = n.user_id
+       WHERE n.expires_at > ?
+       ORDER BY CASE WHEN n.user_id = ? THEN 0 ELSE 1 END, n.created_at DESC
+       LIMIT 40`,
+      now,
+      req.user.id
+    );
 
     const onlineIds = getOnlineUserIds();
     return res.json({
@@ -516,12 +568,12 @@ function createApp(options = {}) {
         text: r.text,
         createdAt: r.created_at,
         expiresAt: r.expires_at,
-        user: toPublicUser(r, onlineIds)
+        user: toPublicUser({ ...r, id: r.user_id }, onlineIds)
       }))
     });
-  });
+  }));
 
-  app.post('/api/notes', requireAuth, (req, res) => {
+  app.post('/api/notes', requireAuth, asyncHandler(async (req, res) => {
     const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
     if (!text || text.length > 60) {
       return res.status(400).json({ error: 'Note must be between 1 and 60 characters.' });
@@ -529,15 +581,20 @@ function createApp(options = {}) {
     const now = Date.now();
     const expiresAt = now + 24 * 60 * 60 * 1000;
     const id = crypto.randomUUID();
-    db.prepare(`
-      INSERT INTO notes (id, user_id, text, created_at, expires_at)
-      VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(user_id) DO UPDATE SET
-        id = excluded.id,
-        text = excluded.text,
-        created_at = excluded.created_at,
-        expires_at = excluded.expires_at
-    `).run(id, req.user.id, text, now, expiresAt);
+    await db.run(
+      `INSERT INTO notes (id, user_id, text, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET
+         id = excluded.id,
+         text = excluded.text,
+         created_at = excluded.created_at,
+         expires_at = excluded.expires_at`,
+      id,
+      req.user.id,
+      text,
+      now,
+      expiresAt
+    );
 
     const note = {
       id,
@@ -549,115 +606,129 @@ function createApp(options = {}) {
     };
     emitToAllOnline({ type: 'note:updated' });
     return res.status(201).json({ note });
-  });
+  }));
 
-  app.delete('/api/notes', requireAuth, (req, res) => {
-    db.prepare('DELETE FROM notes WHERE user_id = ?').run(req.user.id);
+  app.delete('/api/notes', requireAuth, asyncHandler(async (req, res) => {
+    await db.run('DELETE FROM notes WHERE user_id = ?', req.user.id);
     emitToAllOnline({ type: 'note:updated' });
     return res.json({ ok: true });
-  });
+  }));
 
   // --- BLOCKING ---
 
-  app.get('/api/blocks', requireAuth, (req, res) => {
-    const rows = db.prepare(`
-      SELECT u.*
-      FROM blocked_users b
-      JOIN users u ON u.id = b.blocked_id
-      WHERE b.blocker_id = ?
-      ORDER BY b.created_at DESC
-    `).all(req.user.id);
+  app.get('/api/blocks', requireAuth, asyncHandler(async (req, res) => {
+    const rows = await db.all(
+      `SELECT u.*
+       FROM blocked_users b
+       JOIN users u ON u.id = b.blocked_id
+       WHERE b.blocker_id = ?
+       ORDER BY b.created_at DESC`,
+      req.user.id
+    );
     const onlineIds = getOnlineUserIds();
     return res.json({ blocked: rows.map((u) => toPublicUser(u, onlineIds)) });
-  });
+  }));
 
-  app.post('/api/users/:id/block', requireAuth, (req, res) => {
+  app.post('/api/users/:id/block', requireAuth, asyncHandler(async (req, res) => {
     const targetId = req.params.id;
     if (!targetId || targetId === req.user.id) {
       return res.status(400).json({ error: 'Cannot block yourself.' });
     }
-    const target = db.prepare('SELECT id, is_bot FROM users WHERE id = ?').get(targetId);
+    const target = await db.get('SELECT id, is_bot FROM users WHERE id = ?', targetId);
     if (!target) return res.status(404).json({ error: 'User not found.' });
     if (target.is_bot) return res.status(400).json({ error: 'Built-in assistant cannot be blocked.' });
 
-    db.prepare(`
-      INSERT OR IGNORE INTO blocked_users (blocker_id, blocked_id, created_at)
-      VALUES (?, ?, ?)
-    `).run(req.user.id, targetId, Date.now());
+    await db.run(
+      `INSERT INTO blocked_users (blocker_id, blocked_id, created_at)
+       VALUES (?, ?, ?) ON CONFLICT DO NOTHING`,
+      req.user.id,
+      targetId,
+      Date.now()
+    );
 
     emitToUser(req.user.id, { type: 'block:updated', userId: targetId });
     emitToUser(targetId, { type: 'block:updated', userId: req.user.id });
     return res.json({ ok: true });
-  });
+  }));
 
-  app.delete('/api/users/:id/block', requireAuth, (req, res) => {
+  app.delete('/api/users/:id/block', requireAuth, asyncHandler(async (req, res) => {
     const targetId = req.params.id;
-    db.prepare('DELETE FROM blocked_users WHERE blocker_id = ? AND blocked_id = ?').run(req.user.id, targetId);
+    await db.run('DELETE FROM blocked_users WHERE blocker_id = ? AND blocked_id = ?', req.user.id, targetId);
     emitToUser(req.user.id, { type: 'block:updated', userId: targetId });
     emitToUser(targetId, { type: 'block:updated', userId: req.user.id });
     return res.json({ ok: true });
-  });
+  }));
 
   // --- USERS & CONVERSATIONS ---
 
-  app.get('/api/users', requireAuth, (req, res) => {
+  app.get('/api/users', requireAuth, asyncHandler(async (req, res) => {
     const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
     const onlineIds = getOnlineUserIds();
     let rows;
     if (q) {
       const pattern = `%${q}%`;
-      rows = db.prepare(`
-        SELECT * FROM users
-        WHERE id != ? AND (LOWER(username) LIKE ? OR LOWER(display_name) LIKE ?)
-        ORDER BY is_bot ASC, display_name ASC
-        LIMIT 30
-      `).all(req.user.id, pattern, pattern);
+      rows = await db.all(
+        `SELECT * FROM users
+         WHERE id != ? AND (LOWER(username) LIKE ? OR LOWER(display_name) LIKE ?)
+         ORDER BY is_bot ASC, display_name ASC
+         LIMIT 30`,
+        req.user.id,
+        pattern,
+        pattern
+      );
     } else {
-      rows = db.prepare(`
-        SELECT * FROM users
-        WHERE id != ?
-        ORDER BY is_bot DESC, last_seen_at DESC
-        LIMIT 30
-      `).all(req.user.id);
+      rows = await db.all(
+        `SELECT * FROM users
+         WHERE id != ?
+         ORDER BY is_bot DESC, last_seen_at DESC
+         LIMIT 30`,
+        req.user.id
+      );
     }
     return res.json({ users: rows.map((u) => toPublicUser(u, onlineIds)) });
-  });
+  }));
 
-  app.get('/api/conversations', requireAuth, (req, res) => {
+  app.get('/api/conversations', requireAuth, asyncHandler(async (req, res) => {
     const onlineIds = getOnlineUserIds();
-    const convs = db.prepare(`
-      SELECT DISTINCT c.*
-      FROM conversations c
-      LEFT JOIN conversation_members cm ON cm.conversation_id = c.id
-      WHERE cm.user_id = ? OR c.user1_id = ? OR c.user2_id = ?
-      ORDER BY c.updated_at DESC
-    `).all(req.user.id, req.user.id, req.user.id);
+    const convs = await db.all(
+      `SELECT DISTINCT c.*
+       FROM conversations c
+       LEFT JOIN conversation_members cm ON cm.conversation_id = c.id
+       WHERE cm.user_id = ? OR c.user1_id = ? OR c.user2_id = ?
+       ORDER BY c.updated_at DESC`,
+      req.user.id,
+      req.user.id,
+      req.user.id
+    );
 
-    const items = convs.map((conv) => buildConversationSummary(conv, req.user.id, onlineIds));
+    const items = [];
+    for (const conv of convs) {
+      items.push(await buildConversationSummary(conv, req.user.id, onlineIds));
+    }
     return res.json({ conversations: items });
-  });
+  }));
 
-  app.post('/api/conversations', requireAuth, (req, res) => {
+  app.post('/api/conversations', requireAuth, asyncHandler(async (req, res) => {
     const targetUserId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
     if (!targetUserId || targetUserId === req.user.id) {
       return res.status(400).json({ error: 'Valid target userId is required.' });
     }
-    const target = db.prepare('SELECT * FROM users WHERE id = ?').get(targetUserId);
+    const target = await db.get('SELECT * FROM users WHERE id = ?', targetUserId);
     if (!target) {
       return res.status(404).json({ error: 'User not found.' });
     }
-    if (getBlockState(db, req.user.id, target.id).anyBlocked) {
+    if ((await getBlockState(db, req.user.id, target.id)).anyBlocked) {
       return res.status(403).json({ error: 'Cannot message a blocked user.' });
     }
 
-    const conv = getOrCreateConversation(db, req.user.id, target.id);
+    const conv = await getOrCreateConversation(db, req.user.id, target.id);
     const onlineIds = getOnlineUserIds();
     return res.status(201).json({
-      conversation: buildConversationSummary(conv, req.user.id, onlineIds)
+      conversation: await buildConversationSummary(conv, req.user.id, onlineIds)
     });
-  });
+  }));
 
-  app.post('/api/conversations/group', requireAuth, (req, res) => {
+  app.post('/api/conversations/group', requireAuth, asyncHandler(async (req, res) => {
     const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
     const rawMembers = Array.isArray(req.body?.memberIds) ? req.body.memberIds : [];
     const cleanMemberIds = Array.from(
@@ -675,42 +746,45 @@ function createApp(options = {}) {
     }
 
     for (const uid of cleanMemberIds) {
-      const exists = db.prepare('SELECT id FROM users WHERE id = ?').get(uid);
+      const exists = await db.get('SELECT id FROM users WHERE id = ?', uid);
       if (!exists) {
         return res.status(404).json({ error: 'One or more selected users were not found.' });
       }
     }
 
-    const conv = createGroupConversation(db, req.user.id, title, cleanMemberIds);
+    const conv = await createGroupConversation(db, req.user.id, title, cleanMemberIds);
     const onlineIds = getOnlineUserIds();
 
     for (const uid of cleanMemberIds) {
       emitToUser(uid, {
         type: 'conversation:new',
-        conversation: buildConversationSummary(conv, uid, onlineIds)
+        conversation: await buildConversationSummary(conv, uid, onlineIds)
       });
     }
 
     return res.status(201).json({
-      conversation: buildConversationSummary(conv, req.user.id, onlineIds)
+      conversation: await buildConversationSummary(conv, req.user.id, onlineIds)
     });
-  });
+  }));
 
-  app.get('/api/conversations/:id/messages', requireAuth, (req, res) => {
-    const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(req.params.id);
+  app.get('/api/conversations/:id/messages', requireAuth, asyncHandler(async (req, res) => {
+    const conv = await db.get('SELECT * FROM conversations WHERE id = ?', req.params.id);
     if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
-    if (!isConversationParticipant(db, conv, req.user.id)) {
+    if (!(await isConversationParticipant(db, conv, req.user.id))) {
       return res.status(403).json({ error: 'Access denied.' });
     }
 
     const now = Date.now();
-    const readUpdate = db.prepare(`
-      UPDATE messages SET read_at = ?
-      WHERE conversation_id = ? AND sender_id != ? AND read_at IS NULL
-    `).run(now, conv.id, req.user.id);
+    const readUpdate = await db.run(
+      `UPDATE messages SET read_at = ?
+       WHERE conversation_id = ? AND sender_id != ? AND read_at IS NULL`,
+      now,
+      conv.id,
+      req.user.id
+    );
 
     if (readUpdate.changes > 0) {
-      emitToConversation(conv.id, {
+      await emitToConversation(conv.id, {
         type: 'message:read',
         conversationId: conv.id,
         readerId: req.user.id,
@@ -723,41 +797,51 @@ function createApp(options = {}) {
 
     let rows;
     if (before && Number.isFinite(before)) {
-      rows = db.prepare(`
-        SELECT * FROM messages
-        WHERE conversation_id = ? AND created_at < ?
-        ORDER BY created_at DESC
-        LIMIT ?
-      `).all(conv.id, before, limit);
+      rows = await db.all(
+        `SELECT * FROM messages
+         WHERE conversation_id = ? AND created_at < ?
+         ORDER BY created_at DESC
+         LIMIT ?`,
+        conv.id,
+        before,
+        limit
+      );
     } else {
-      rows = db.prepare(`
-        SELECT * FROM messages
-        WHERE conversation_id = ?
-        ORDER BY created_at DESC
-        LIMIT ?
-      `).all(conv.id, limit);
+      rows = await db.all(
+        `SELECT * FROM messages
+         WHERE conversation_id = ?
+         ORDER BY created_at DESC
+         LIMIT ?`,
+        conv.id,
+        limit
+      );
     }
 
     rows.reverse();
-    return res.json({
-      messages: rows.map((r) => formatMessageRow(db, r))
-    });
-  });
+    const formatted = [];
+    for (const r of rows) {
+      formatted.push(await formatMessageRow(db, r));
+    }
+    return res.json({ messages: formatted });
+  }));
 
-  app.post('/api/conversations/:id/read', requireAuth, (req, res) => {
-    const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(req.params.id);
+  app.post('/api/conversations/:id/read', requireAuth, asyncHandler(async (req, res) => {
+    const conv = await db.get('SELECT * FROM conversations WHERE id = ?', req.params.id);
     if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
-    if (!isConversationParticipant(db, conv, req.user.id)) {
+    if (!(await isConversationParticipant(db, conv, req.user.id))) {
       return res.status(403).json({ error: 'Access denied.' });
     }
     const now = Date.now();
-    const result = db.prepare(`
-      UPDATE messages SET read_at = ?
-      WHERE conversation_id = ? AND sender_id != ? AND read_at IS NULL
-    `).run(now, conv.id, req.user.id);
+    const result = await db.run(
+      `UPDATE messages SET read_at = ?
+       WHERE conversation_id = ? AND sender_id != ? AND read_at IS NULL`,
+      now,
+      conv.id,
+      req.user.id
+    );
 
     if (result.changes > 0) {
-      emitToConversation(conv.id, {
+      await emitToConversation(conv.id, {
         type: 'message:read',
         conversationId: conv.id,
         readerId: req.user.id,
@@ -765,23 +849,23 @@ function createApp(options = {}) {
       }, req.user.id);
     }
     return res.json({ ok: true, updated: result.changes });
-  });
+  }));
 
-  app.post('/api/conversations/:id/vanish', requireAuth, (req, res) => {
-    const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(req.params.id);
+  app.post('/api/conversations/:id/vanish', requireAuth, asyncHandler(async (req, res) => {
+    const conv = await db.get('SELECT * FROM conversations WHERE id = ?', req.params.id);
     if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
-    if (!isConversationParticipant(db, conv, req.user.id)) {
+    if (!(await isConversationParticipant(db, conv, req.user.id))) {
       return res.status(403).json({ error: 'Access denied.' });
     }
     const enabled = Boolean(req.body?.enabled);
-    db.prepare('UPDATE conversations SET vanish_mode = ? WHERE id = ?').run(enabled ? 1 : 0, conv.id);
+    await db.run('UPDATE conversations SET vanish_mode = ? WHERE id = ?', enabled ? 1 : 0, conv.id);
 
     let clearedIds = [];
     if (!enabled) {
-      clearedIds = purgeSeenVanishMessages(conv.id);
+      clearedIds = await purgeSeenVanishMessages(conv.id);
     }
 
-    emitToConversation(conv.id, {
+    await emitToConversation(conv.id, {
       type: 'conversation:vanish',
       conversationId: conv.id,
       vanishMode: enabled,
@@ -789,34 +873,38 @@ function createApp(options = {}) {
     });
 
     return res.json({ vanishMode: enabled, clearedIds });
-  });
+  }));
 
-  app.post('/api/conversations/:id/vanish/clear', requireAuth, (req, res) => {
-    const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(req.params.id);
+  app.post('/api/conversations/:id/vanish/clear', requireAuth, asyncHandler(async (req, res) => {
+    const conv = await db.get('SELECT * FROM conversations WHERE id = ?', req.params.id);
     if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
-    if (!isConversationParticipant(db, conv, req.user.id)) {
+    if (!(await isConversationParticipant(db, conv, req.user.id))) {
       return res.status(403).json({ error: 'Access denied.' });
     }
-    const clearedIds = purgeSeenVanishMessages(conv.id);
+    const clearedIds = await purgeSeenVanishMessages(conv.id);
     return res.json({ clearedIds });
-  });
+  }));
 
-  app.get('/api/conversations/:id/media', requireAuth, (req, res) => {
-    const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(req.params.id);
+  app.get('/api/conversations/:id/media', requireAuth, asyncHandler(async (req, res) => {
+    const conv = await db.get('SELECT * FROM conversations WHERE id = ?', req.params.id);
     if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
-    if (!isConversationParticipant(db, conv, req.user.id)) {
+    if (!(await isConversationParticipant(db, conv, req.user.id))) {
       return res.status(403).json({ error: 'Access denied.' });
     }
-    const rows = db.prepare(`
-      SELECT * FROM messages
-      WHERE conversation_id = ? AND is_deleted = 0 AND media_id IS NOT NULL AND type IN ('image', 'audio')
-      ORDER BY created_at DESC
-      LIMIT 100
-    `).all(conv.id);
-    return res.json({ items: rows.map((r) => formatMessageRow(db, r)) });
-  });
+    const rows = await db.all(
+      `SELECT * FROM messages
+       WHERE conversation_id = ? AND is_deleted = 0 AND media_id IS NOT NULL AND type IN ('image', 'audio')
+       ORDER BY created_at DESC
+       LIMIT 100`,
+      conv.id
+    );
+    const items = [];
+    for (const r of rows) {
+      items.push(await formatMessageRow(db, r));
+    }
+    return res.json({ items });
+  }));
 
-  // Conditionally apply multer only when multipart/form-data is sent
   function maybeMultipart(req, res, next) {
     const ct = req.headers['content-type'] || '';
     if (ct.includes('multipart/form-data')) {
@@ -830,15 +918,15 @@ function createApp(options = {}) {
     return next();
   }
 
-  app.post('/api/conversations/:id/messages', requireAuth, maybeMultipart, (req, res) => {
-    const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(req.params.id);
+  app.post('/api/conversations/:id/messages', requireAuth, maybeMultipart, asyncHandler(async (req, res) => {
+    const conv = await db.get('SELECT * FROM conversations WHERE id = ?', req.params.id);
     if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
-    if (!isConversationParticipant(db, conv, req.user.id)) {
+    if (!(await isConversationParticipant(db, conv, req.user.id))) {
       return res.status(403).json({ error: 'Access denied.' });
     }
     if (!conv.is_group) {
       const peerId = conv.user1_id === req.user.id ? conv.user2_id : conv.user1_id;
-      if (getBlockState(db, req.user.id, peerId).anyBlocked) {
+      if ((await getBlockState(db, req.user.id, peerId)).anyBlocked) {
         return res.status(403).json({ error: 'Messaging is disabled because one of you has blocked the other.' });
       }
     }
@@ -852,7 +940,7 @@ function createApp(options = {}) {
     const replyToId = typeof req.body?.replyToId === 'string' && req.body.replyToId.trim() ? req.body.replyToId.trim() : null;
 
     if (replyToId) {
-      const parent = db.prepare('SELECT id, conversation_id FROM messages WHERE id = ?').get(replyToId);
+      const parent = await db.get('SELECT id, conversation_id FROM messages WHERE id = ?', replyToId);
       if (!parent || parent.conversation_id !== conv.id) {
         return res.status(400).json({ error: 'Invalid reply target message.' });
       }
@@ -891,32 +979,53 @@ function createApp(options = {}) {
 
       mediaId = crypto.randomUUID();
       const storedName = `${mediaId}${inspected.ext}`;
-      fs.writeFileSync(path.join(uploadDir, storedName), req.file.buffer);
+      if (!db.isPostgres) {
+        fs.writeFileSync(path.join(uploadDir, storedName), req.file.buffer);
+      }
 
-      db.prepare(`
-        INSERT INTO media_files (id, uploader_id, conversation_id, kind, mime_type, stored_name, size_bytes, duration_ms, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(mediaId, req.user.id, conv.id, msgType, inspected.mime, storedName, req.file.buffer.length, durationMs, Date.now());
+      await db.run(
+        `INSERT INTO media_files (id, uploader_id, conversation_id, kind, mime_type, stored_name, size_bytes, duration_ms, data, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        mediaId,
+        req.user.id,
+        conv.id,
+        msgType,
+        inspected.mime,
+        storedName,
+        req.file.buffer.length,
+        durationMs,
+        db.isPostgres ? req.file.buffer : null,
+        Date.now()
+      );
     }
 
     const msgId = crypto.randomUUID();
     const now = Date.now();
     const isVanish = conv.vanish_mode ? 1 : 0;
-    db.prepare(`
-      INSERT INTO messages (id, conversation_id, sender_id, type, body, media_id, reply_to_id, is_vanish, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(msgId, conv.id, req.user.id, msgType, bodyText, mediaId, replyToId, isVanish, now);
+    await db.run(
+      `INSERT INTO messages (id, conversation_id, sender_id, type, body, media_id, reply_to_id, is_vanish, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      msgId,
+      conv.id,
+      req.user.id,
+      msgType,
+      bodyText,
+      mediaId,
+      replyToId,
+      isVanish,
+      now
+    );
 
-    db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(now, conv.id);
+    await db.run('UPDATE conversations SET updated_at = ? WHERE id = ?', now, conv.id);
 
-    const insertedRow = db.prepare('SELECT * FROM messages WHERE id = ?').get(msgId);
-    const formatted = formatMessageRow(db, insertedRow);
+    const insertedRow = await db.get('SELECT * FROM messages WHERE id = ?', msgId);
+    const formatted = await formatMessageRow(db, insertedRow);
 
-    emitToConversation(conv.id, { type: 'message:new', message: formatted });
+    await emitToConversation(conv.id, { type: 'message:new', message: formatted });
 
     if (!conv.is_group) {
       const peerId = conv.user1_id === req.user.id ? conv.user2_id : conv.user1_id;
-      const peer = db.prepare('SELECT id, is_bot FROM users WHERE id = ?').get(peerId);
+      const peer = await db.get('SELECT id, is_bot FROM users WHERE id = ?', peerId);
       if (peer && peer.is_bot) {
         scheduleBotReply({
           db,
@@ -931,19 +1040,19 @@ function createApp(options = {}) {
     }
 
     return res.status(201).json({ message: formatted });
-  });
+  }));
 
-  app.post('/api/messages/:id/react', requireAuth, (req, res) => {
+  app.post('/api/messages/:id/react', requireAuth, asyncHandler(async (req, res) => {
     const emoji = typeof req.body?.emoji === 'string' ? req.body.emoji.trim() : '';
     if (!emoji || !ALLOWED_REACTIONS.has(emoji)) {
       return res.status(400).json({ error: 'Invalid reaction emoji.' });
     }
 
-    const msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(req.params.id);
+    const msg = await db.get('SELECT * FROM messages WHERE id = ?', req.params.id);
     if (!msg) return res.status(404).json({ error: 'Message not found.' });
 
-    const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(msg.conversation_id);
-    if (!isConversationParticipant(db, conv, req.user.id)) {
+    const conv = await db.get('SELECT * FROM conversations WHERE id = ?', msg.conversation_id);
+    if (!(await isConversationParticipant(db, conv, req.user.id))) {
       return res.status(403).json({ error: 'Access denied.' });
     }
     if (msg.is_deleted) {
@@ -966,7 +1075,7 @@ function createApp(options = {}) {
       reactions[emoji] = [...existingList, req.user.id];
     }
 
-    db.prepare('UPDATE messages SET reactions_json = ? WHERE id = ?').run(JSON.stringify(reactions), msg.id);
+    await db.run('UPDATE messages SET reactions_json = ? WHERE id = ?', JSON.stringify(reactions), msg.id);
 
     const payload = {
       type: 'message:reaction',
@@ -974,29 +1083,31 @@ function createApp(options = {}) {
       messageId: msg.id,
       reactions
     };
-    emitToConversation(conv.id, payload);
+    await emitToConversation(conv.id, payload);
 
     return res.json({ reactions });
-  });
+  }));
 
-  app.delete('/api/messages/:id', requireAuth, (req, res) => {
-    const msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(req.params.id);
+  app.delete('/api/messages/:id', requireAuth, asyncHandler(async (req, res) => {
+    const msg = await db.get('SELECT * FROM messages WHERE id = ?', req.params.id);
     if (!msg) return res.status(404).json({ error: 'Message not found.' });
     if (msg.sender_id !== req.user.id) {
       return res.status(403).json({ error: 'You can only unsend your own messages.' });
     }
 
-    const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(msg.conversation_id);
+    const conv = await db.get('SELECT * FROM conversations WHERE id = ?', msg.conversation_id);
     if (msg.media_id) {
-      const media = db.prepare('SELECT id, stored_name FROM media_files WHERE id = ?').get(msg.media_id);
+      const media = await db.get('SELECT id, stored_name FROM media_files WHERE id = ?', msg.media_id);
       if (media) {
-        fs.rmSync(path.join(uploadDir, media.stored_name), { force: true });
-        db.prepare('UPDATE messages SET media_id = NULL WHERE id = ?').run(msg.id);
-        db.prepare('DELETE FROM media_files WHERE id = ?').run(media.id);
+        if (!db.isPostgres) {
+          fs.rmSync(path.join(uploadDir, media.stored_name), { force: true });
+        }
+        await db.run('UPDATE messages SET media_id = NULL WHERE id = ?', msg.id);
+        await db.run('DELETE FROM media_files WHERE id = ?', media.id);
       }
     }
 
-    db.prepare("UPDATE messages SET is_deleted = 1, body = '', reactions_json = '{}' WHERE id = ?").run(msg.id);
+    await db.run("UPDATE messages SET is_deleted = 1, body = '', reactions_json = '{}' WHERE id = ?", msg.id);
 
     if (conv) {
       const payload = {
@@ -1004,23 +1115,52 @@ function createApp(options = {}) {
         conversationId: conv.id,
         messageId: msg.id
       };
-      emitToConversation(conv.id, payload);
+      await emitToConversation(conv.id, payload);
     }
 
     return res.json({ ok: true });
-  });
+  }));
 
   // --- AUTHENTICATED MEDIA STREAMING (with HTTP Range support for audio scrubbing) ---
 
-  app.get('/api/media/:id', requireAuth, (req, res) => {
-    const media = db.prepare('SELECT * FROM media_files WHERE id = ?').get(req.params.id);
+  app.get('/api/media/:id', requireAuth, asyncHandler(async (req, res) => {
+    const media = await db.get('SELECT * FROM media_files WHERE id = ?', req.params.id);
     if (!media) return res.status(404).json({ error: 'Media not found.' });
 
     if (media.kind !== 'avatar') {
-      const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(media.conversation_id);
-      if (!isConversationParticipant(db, conv, req.user.id)) {
+      const conv = await db.get('SELECT * FROM conversations WHERE id = ?', media.conversation_id);
+      if (!(await isConversationParticipant(db, conv, req.user.id))) {
         return res.status(403).json({ error: 'Access denied to this conversation media.' });
       }
+    }
+
+    res.setHeader('Content-Type', media.mime_type);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.setHeader('Accept-Ranges', 'bytes');
+
+    // Serve directly from PostgreSQL BYTEA buffer when stored in DB
+    if (media.data) {
+      const buf = Buffer.isBuffer(media.data) ? media.data : Buffer.from(media.data);
+      const total = buf.length;
+      const range = req.headers.range;
+      if (range) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+        if (!match) {
+          return res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+        }
+        const start = match[1] ? parseInt(match[1], 10) : 0;
+        const end = match[2] ? Math.min(parseInt(match[2], 10), total - 1) : total - 1;
+        if (start > end || start >= total) {
+          return res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+        }
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+        res.setHeader('Content-Length', end - start + 1);
+        return res.send(buf.subarray(start, end + 1));
+      }
+      res.setHeader('Content-Length', total);
+      return res.send(buf);
     }
 
     const filePath = path.join(uploadDir, path.basename(media.stored_name));
@@ -1030,11 +1170,6 @@ function createApp(options = {}) {
 
     const stat = fs.statSync(filePath);
     const total = stat.size;
-    res.setHeader('Content-Type', media.mime_type);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'private, max-age=3600');
-    res.setHeader('Accept-Ranges', 'bytes');
-
     const range = req.headers.range;
     if (range) {
       const match = /^bytes=(\d*)-(\d*)$/.exec(range);
@@ -1054,31 +1189,42 @@ function createApp(options = {}) {
 
     res.setHeader('Content-Length', total);
     return fs.createReadStream(filePath).pipe(res);
-  });
+  }));
 
   // Static frontend assets
   app.use(express.static(publicDir));
 
+  // Global error handler
+  app.use((err, _req, res, _next) => {
+    console.error('Unhandled server error:', err);
+    if (res.headersSent) return;
+    res.status(500).json({ error: 'Internal server error.' });
+  });
+
   // WebSocket upgrade authentication
-  server.on('upgrade', (req, socket, head) => {
-    const url = new URL(req.url, 'http://localhost');
-    if (url.pathname !== '/ws') {
-      socket.destroy();
-      return;
-    }
+  server.on('upgrade', async (req, socket, head) => {
+    try {
+      const url = new URL(req.url, 'http://localhost');
+      if (url.pathname !== '/ws') {
+        socket.destroy();
+        return;
+      }
 
-    const cookies = parseCookies(req.headers.cookie || '');
-    const resolved = resolveSessionUser(cookies[COOKIE_NAME]);
-    if (!resolved) {
-      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-      socket.destroy();
-      return;
-    }
+      const cookies = parseCookies(req.headers.cookie || '');
+      const resolved = await resolveSessionUser(cookies[COOKIE_NAME]);
+      if (!resolved) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
 
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      ws.userId = resolved.user.id;
-      wss.emit('connection', ws, req);
-    });
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        ws.userId = resolved.user.id;
+        wss.emit('connection', ws, req);
+      });
+    } catch {
+      socket.destroy();
+    }
   });
 
   wss.on('connection', (ws) => {
@@ -1088,67 +1234,71 @@ function createApp(options = {}) {
     userSockets.get(uid).add(ws);
 
     if (wasOffline) {
-      db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(Date.now(), uid);
-      broadcastPresence(uid, true);
+      db.run('UPDATE users SET last_seen_at = ? WHERE id = ?', Date.now(), uid).catch(() => {});
+      broadcastPresence(uid, true).catch(() => {});
     }
 
-    ws.on('message', (raw) => {
+    ws.on('message', async (raw) => {
       let msg;
       try {
         msg = JSON.parse(raw.toString('utf8'));
       } catch {
         return;
       }
-      if (msg && msg.type === 'typing' && typeof msg.conversationId === 'string') {
-        const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(msg.conversationId);
-        if (!isConversationParticipant(db, conv, uid)) return;
-        emitToConversation(conv.id, {
-          type: 'typing',
-          conversationId: conv.id,
-          userId: uid,
-          isTyping: Boolean(msg.isTyping)
-        }, uid);
-        return;
-      }
+      try {
+        if (msg && msg.type === 'typing' && typeof msg.conversationId === 'string') {
+          const conv = await db.get('SELECT * FROM conversations WHERE id = ?', msg.conversationId);
+          if (!(await isConversationParticipant(db, conv, uid))) return;
+          await emitToConversation(conv.id, {
+            type: 'typing',
+            conversationId: conv.id,
+            userId: uid,
+            isTyping: Boolean(msg.isTyping)
+          }, uid);
+          return;
+        }
 
-      const CALL_SIGNALS = new Set(['call:invite', 'call:answer', 'call:ice', 'call:reject', 'call:hangup']);
-      if (msg && CALL_SIGNALS.has(msg.type) && typeof msg.conversationId === 'string') {
-        const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(msg.conversationId);
-        if (!conv || conv.is_group || !isConversationParticipant(db, conv, uid)) return;
-        const peerId = conv.user1_id === uid ? conv.user2_id : conv.user1_id;
-        if (!peerId || getBlockState(db, uid, peerId).anyBlocked) {
-          emitToUser(uid, { type: 'call:unavailable', conversationId: conv.id, reason: 'Call unavailable.' });
-          return;
-        }
-        const peerRow = db.prepare('SELECT id, is_bot FROM users WHERE id = ?').get(peerId);
-        if (!peerRow || peerRow.is_bot) {
-          emitToUser(uid, { type: 'call:unavailable', conversationId: conv.id, reason: 'Cannot call assistant bot.' });
-          return;
-        }
-        if (msg.type === 'call:invite') {
-          const peerSockets = userSockets.get(peerId);
-          if (!peerSockets || peerSockets.size === 0) {
-            emitToUser(uid, { type: 'call:unavailable', conversationId: conv.id, reason: 'User is offline.' });
+        const CALL_SIGNALS = new Set(['call:invite', 'call:answer', 'call:ice', 'call:reject', 'call:hangup']);
+        if (msg && CALL_SIGNALS.has(msg.type) && typeof msg.conversationId === 'string') {
+          const conv = await db.get('SELECT * FROM conversations WHERE id = ?', msg.conversationId);
+          if (!conv || conv.is_group || !(await isConversationParticipant(db, conv, uid))) return;
+          const peerId = conv.user1_id === uid ? conv.user2_id : conv.user1_id;
+          if (!peerId || (await getBlockState(db, uid, peerId)).anyBlocked) {
+            emitToUser(uid, { type: 'call:unavailable', conversationId: conv.id, reason: 'Call unavailable.' });
             return;
           }
-          const callerRow = db.prepare('SELECT * FROM users WHERE id = ?').get(uid);
-          emitToUser(peerId, {
-            type: 'call:invite',
-            conversationId: conv.id,
-            callType: msg.callType === 'video' ? 'video' : 'audio',
-            offer: msg.offer,
-            fromUser: toPublicUser(callerRow, getOnlineUserIds())
-          });
-        } else {
-          emitToUser(peerId, {
-            type: msg.type,
-            conversationId: conv.id,
-            fromUserId: uid,
-            answer: msg.answer,
-            candidate: msg.candidate,
-            reason: msg.reason
-          });
+          const peerRow = await db.get('SELECT id, is_bot FROM users WHERE id = ?', peerId);
+          if (!peerRow || peerRow.is_bot) {
+            emitToUser(uid, { type: 'call:unavailable', conversationId: conv.id, reason: 'Cannot call assistant bot.' });
+            return;
+          }
+          if (msg.type === 'call:invite') {
+            const peerSockets = userSockets.get(peerId);
+            if (!peerSockets || peerSockets.size === 0) {
+              emitToUser(uid, { type: 'call:unavailable', conversationId: conv.id, reason: 'User is offline.' });
+              return;
+            }
+            const callerRow = await db.get('SELECT * FROM users WHERE id = ?', uid);
+            emitToUser(peerId, {
+              type: 'call:invite',
+              conversationId: conv.id,
+              callType: msg.callType === 'video' ? 'video' : 'audio',
+              offer: msg.offer,
+              fromUser: toPublicUser(callerRow, getOnlineUserIds())
+            });
+          } else {
+            emitToUser(peerId, {
+              type: msg.type,
+              conversationId: conv.id,
+              fromUserId: uid,
+              answer: msg.answer,
+              candidate: msg.candidate,
+              reason: msg.reason
+            });
+          }
         }
+      } catch {
+        // ignore malformed or interrupted signaling
       }
     });
 
@@ -1158,25 +1308,24 @@ function createApp(options = {}) {
         set.delete(ws);
         if (set.size === 0) {
           userSockets.delete(uid);
-          db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(Date.now(), uid);
-          broadcastPresence(uid, false);
+          db.run('UPDATE users SET last_seen_at = ? WHERE id = ?', Date.now(), uid).catch(() => {});
+          broadcastPresence(uid, false).catch(() => {});
         }
       }
     });
   });
 
-  function close() {
+  async function close() {
     for (const sockets of userSockets.values()) {
       for (const ws of sockets) ws.close();
     }
     userSockets.clear();
     wss.close();
     server.close();
-    db.close();
+    await db.close();
   }
 
   return { app, server, db, wss, close };
 }
 
 module.exports = { createApp };
-
