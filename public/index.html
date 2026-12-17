@@ -161,7 +161,10 @@
           </div>
           <h2>Your Messages</h2>
           <p>Send private photos, voice notes, and text messages securely in real time.</p>
-          <button id="empty-new-chat-btn" class="btn-primary btn-sm" type="button">Send Message</button>
+          <div class="empty-actions">
+            <button id="empty-new-chat-btn" class="btn-primary btn-sm" type="button">Find People / New Chat</button>
+            <button id="empty-invite-btn" class="btn-secondary" type="button">Copy Invite Link</button>
+          </div>
         </div>
 
         <!-- Active conversation -->
@@ -390,7 +393,11 @@
         </div>
         <div class="modal-search">
           <span>To:</span>
-          <input id="modal-user-search" type="search" placeholder="Search username or name..." autocomplete="off" />
+          <input id="modal-user-search" type="search" placeholder="Search registered users..." autocomplete="off" />
+        </div>
+        <div class="invite-strip">
+          <span>Friend not listed? Share your app link so they can Sign Up.</span>
+          <button id="modal-invite-btn" class="btn-secondary" type="button">Copy Link</button>
         </div>
         <div id="modal-user-list" class="modal-user-list"></div>
         <div id="group-create-footer" class="modal-footer-bar hidden">

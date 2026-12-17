@@ -1424,6 +1424,19 @@ function init() {
   el('block-toggle-btn').addEventListener('click', togglePeerBlock);
   el('unblock-inline-btn').addEventListener('click', togglePeerBlock);
 
+  // Copy invite link
+  const copyInviteLink = async () => {
+    const url = window.location.origin;
+    try {
+      await navigator.clipboard.writeText(url);
+      showToast('App link copied! Send it to friends so they can Sign Up.');
+    } catch {
+      showToast(`Share this link: ${url}`);
+    }
+  };
+  el('empty-invite-btn').addEventListener('click', copyInviteLink);
+  el('modal-invite-btn').addEventListener('click', copyInviteLink);
+
   // Auth tabs & password toggles
   el('tab-login').addEventListener('click', () => switchAuthTab('login'));
   el('tab-signup').addEventListener('click', () => switchAuthTab('signup'));

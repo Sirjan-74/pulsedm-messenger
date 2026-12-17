@@ -127,6 +127,14 @@ test('signup, login, CSRF enforcement, and forged cookie rejection', async () =>
   });
   assert.equal(login.res.status, 200);
   assert.equal(login.data.user.username, 'alice');
+
+  // Valid login with leading @ before username
+  const atLogin = await apiReq('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: '@alice', password: 'Password123!' }
+  });
+  assert.equal(atLogin.res.status, 200);
+  assert.equal(atLogin.data.user.username, 'alice');
 });
 
 test('real-time WebSocket text, image, audio, reactions, and participant-only media security', async () => {

@@ -352,7 +352,10 @@ function createApp(options = {}) {
   });
 
   app.post('/api/auth/login', authLimiter, (req, res) => {
-    const identifier = typeof req.body?.identifier === 'string' ? req.body.identifier.trim().toLowerCase() : '';
+    let identifier = typeof req.body?.identifier === 'string' ? req.body.identifier.trim().toLowerCase() : '';
+    if (identifier.startsWith('@') && !identifier.includes('@', 1)) {
+      identifier = identifier.slice(1);
+    }
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
     if (!identifier || !password) {
