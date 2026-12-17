@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PulseDM — Secure Messenger</title>
+  <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- AUTH VIEW -->
+    <main id="auth-view" class="auth-shell hidden">
+      <div class="auth-card">
+        <div class="auth-brand">
+          <div class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 32 32" width="32" height="32" fill="none">
+              <path d="M16 3C8.82 3 3 8.43 3 15.13c0 3.82 1.89 7.22 4.86 9.45V29l4.46-2.45c1.16.32 2.4.49 3.68.49 7.18 0 13-5.43 13-12.13S23.18 3 16 3z" stroke="white" stroke-width="2.2" stroke-linejoin="round"/>
+              <path d="M10.5 16.5l3.8-4.1 3.2 2.8 4-4.2-3.8 4.2-3.2-2.8-4 4.1z" fill="white"/>
+            </svg>
+          </div>
+          <div>
+            <h1 class="brand-title">PulseDM</h1>
+            <p class="brand-sub">Secure Real-Time Direct Messaging</p>
+          </div>
+        </div>
+
+        <div class="auth-tabs" role="tablist">
+          <button id="tab-login" class="auth-tab active" role="tab" aria-selected="true" type="button">Log In</button>
+          <button id="tab-signup" class="auth-tab" role="tab" aria-selected="false" type="button">Sign Up</button>
+        </div>
+
+        <div id="auth-error" class="auth-alert hidden" role="alert"></div>
+
+        <!-- Login Form -->
+        <form id="login-form" class="auth-form" autocomplete="on">
+          <label class="field">
+            <span>Username or Email</span>
+            <input id="login-identifier" name="identifier" type="text" placeholder="alex_dev or alex@example.com" required autocomplete="username" />
+          </label>
+          <label class="field">
+            <span>Password</span>
+            <div class="password-wrap">
+              <input id="login-password" name="password" type="password" placeholder="Enter your password" required autocomplete="current-password" />
+              <button type="button" class="toggle-pass" data-target="login-password" aria-label="Show password">Show</button>
+            </div>
+          </label>
+          <button id="login-submit" class="btn-primary" type="submit">Log In</button>
+        </form>
+
+        <!-- Signup Form -->
+        <form id="signup-form" class="auth-form hidden" autocomplete="on">
+          <label class="field">
+            <span>Full Name</span>
+            <input id="signup-display" name="displayName" type="text" placeholder="Alex Rivera" maxlength="50" required autocomplete="name" />
+          </label>
+          <label class="field">
+            <span>Username</span>
+            <input id="signup-username" name="username" type="text" placeholder="alex_rivera" maxlength="24" required autocomplete="username" />
+          </label>
+          <label class="field">
+            <span>Email</span>
+            <input id="signup-email" name="email" type="email" placeholder="alex@example.com" maxlength="120" required autocomplete="email" />
+          </label>
+          <label class="field">
+            <span>Password (min. 8 characters)</span>
+            <div class="password-wrap">
+              <input id="signup-password" name="password" type="password" placeholder="Create a strong password" minlength="8" maxlength="128" required autocomplete="new-password" />
+              <button type="button" class="toggle-pass" data-target="signup-password" aria-label="Show password">Show</button>
+            </div>
+            <div class="strength-bar"><span id="password-strength-fill"></span></div>
+          </label>
+          <button id="signup-submit" class="btn-primary" type="submit">Create Secure Account</button>
+        </form>
+
+        <div class="auth-security-note">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+          </svg>
+          <span>Salted scrypt passwords, HttpOnly HMAC sessions &amp; private participant-only media</span>
+        </div>
+      </div>
+    </main>
+
+    <!-- MESSENGER VIEW -->
+    <div id="chat-view" class="messenger-shell hidden">
+      <!-- LEFT SIDEBAR -->
+      <aside id="sidebar" class="sidebar">
+        <header class="sidebar-header">
+          <button id="open-profile-btn" class="me-pill" type="button" title="Profile &amp; Security Settings">
+            <span id="me-avatar" class="avatar avatar-ring"></span>
+            <span class="me-meta">
+              <strong id="me-username"></strong>
+              <small id="me-display"></small>
+            </span>
+          </button>
+          <div class="header-actions">
+            <button id="theme-toggle-btn" class="icon-btn" type="button" title="Toggle Dark/Light Mode" aria-label="Toggle theme">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="12" cy="12" r="5"/>
+                <path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/>
+              </svg>
+            </button>
+            <button id="new-chat-btn" class="icon-btn" type="button" title="New Message" aria-label="New message">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
+                <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
+              </svg>
+            </button>
+            <button id="logout-btn" class="icon-btn" type="button" title="Log Out" aria-label="Log out">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+                <polyline points="16 17 21 12 16 7"/>
+                <line x1="21" y1="12" x2="9" y2="12"/>
+              </svg>
+            </button>
+          </div>
+        </header>
+
+        <div class="search-box">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="8"/>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+          </svg>
+          <input id="sidebar-search" type="search" placeholder="Search messages or find users..." autocomplete="off" />
+        </div>
+
+        <div id="user-search-results" class="search-results hidden"></div>
+
+        <div class="section-label">Messages</div>
+        <div id="conversation-list" class="conversation-list" role="list"></div>
+      </aside>
+
+      <!-- MAIN CHAT PANE -->
+      <section id="chat-pane" class="chat-pane">
+        <!-- Empty state -->
+        <div id="chat-empty" class="chat-empty">
+          <div class="empty-ring">
+            <svg viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" stroke-width="1.6">
+              <path d="M22 2L11 13"/>
+              <path d="M22 2l-7 20-4-9-9-4 20-7z"/>
+            </svg>
+          </div>
+          <h2>Your Messages</h2>
+          <p>Send private photos, voice notes, and text messages securely in real time.</p>
+          <button id="empty-new-chat-btn" class="btn-primary btn-sm" type="button">Send Message</button>
+        </div>
+
+        <!-- Active conversation -->
+        <div id="chat-active" class="chat-active hidden">
+          <header class="chat-header">
+            <div class="chat-header-left">
+              <button id="mobile-back-btn" class="icon-btn mobile-only" type="button" aria-label="Back to conversations">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2">
+                  <polyline points="15 18 9 12 15 6"/>
+                </svg>
+              </button>
+              <div id="peer-avatar" class="avatar"></div>
+              <div class="peer-info">
+                <div class="peer-name-row">
+                  <strong id="peer-display-name"></strong>
+                  <span id="peer-bot-badge" class="bot-badge hidden">BOT</span>
+                </div>
+                <span id="peer-status" class="peer-status"></span>
+              </div>
+            </div>
+            <div class="chat-header-right">
+              <span class="secure-pill" title="Participant-locked media &amp; authenticated WebSocket">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2">
+                  <rect x="3" y="11" width="18" height="11" rx="2"/>
+                  <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+                </svg>
+                Secured
+              </span>
+            </div>
+          </header>
+
+          <div id="messages-scroll" class="messages-scroll">
+            <div id="messages-list" class="messages-list"></div>
+            <div id="typing-indicator" class="typing-row hidden">
+              <div class="typing-bubble">
+                <span></span><span></span><span></span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Drop overlay for images -->
+          <div id="drop-overlay" class="drop-overlay hidden">
+            <div class="drop-card">Drop image to attach</div>
+          </div>
+
+          <!-- Composer area -->
+          <footer class="composer-wrap">
+            <!-- Reply banner -->
+            <div id="reply-banner" class="reply-banner hidden">
+              <div class="reply-banner-text">
+                <small id="reply-banner-label"></small>
+                <span id="reply-banner-snippet"></span>
+              </div>
+              <button id="cancel-reply-btn" class="icon-btn" type="button" aria-label="Cancel reply">&times;</button>
+            </div>
+
+            <!-- Staged media preview -->
+            <div id="staged-media-banner" class="staged-banner hidden">
+              <div id="staged-preview-content" class="staged-preview-content"></div>
+              <button id="cancel-media-btn" class="icon-btn" type="button" aria-label="Remove attachment">&times;</button>
+            </div>
+
+            <!-- Voice recording bar -->
+            <div id="recording-bar" class="recording-bar hidden">
+              <button id="rec-cancel-btn" class="icon-btn danger" type="button" title="Discard recording" aria-label="Discard recording">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+                  <polyline points="3 6 5 6 21 6"/>
+                  <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+                </svg>
+              </button>
+              <div class="rec-live">
+                <span class="rec-dot"></span>
+                <span id="rec-timer" class="rec-timer">0:00</span>
+                <div id="rec-bars" class="rec-bars"></div>
+              </div>
+              <button id="rec-send-btn" class="btn-send-pill" type="button">Send Voice</button>
+            </div>
+
+            <!-- Default composer pill -->
+            <form id="composer-form" class="composer-pill">
+              <div class="emoji-anchor">
+                <button id="emoji-toggle-btn" class="icon-btn" type="button" title="Insert emoji" aria-label="Insert emoji">
+                  <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9">
+                    <circle cx="12" cy="12" r="10"/>
+                    <path d="M8 14s1.5 2 4 2 4-2 4-2"/>
+                    <line x1="9" y1="9" x2="9.01" y2="9"/>
+                    <line x1="15" y1="9" x2="15.01" y2="9"/>
+                  </svg>
+                </button>
+                <div id="emoji-popover" class="emoji-popover hidden"></div>
+              </div>
+
+              <input id="message-input" type="text" placeholder="Message..." maxlength="2000" autocomplete="off" />
+
+              <div class="composer-tools">
+                <button id="mic-btn" class="icon-btn" type="button" title="Record voice note" aria-label="Record voice note">
+                  <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9">
+                    <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
+                    <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                    <line x1="12" y1="19" x2="12" y2="23"/>
+                    <line x1="8" y1="23" x2="16" y2="23"/>
+                  </svg>
+                </button>
+
+                <button id="audio-upload-btn" class="icon-btn" type="button" title="Send audio file" aria-label="Send audio file">
+                  <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9">
+                    <path d="M9 18V5l12-2v13"/>
+                    <circle cx="6" cy="18" r="3"/>
+                    <circle cx="18" cy="16" r="3"/>
+                  </svg>
+                </button>
+
+                <button id="image-upload-btn" class="icon-btn" type="button" title="Send image" aria-label="Send image">
+                  <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9">
+                    <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
+                    <circle cx="8.5" cy="8.5" r="1.5"/>
+                    <polyline points="21 15 16 10 5 21"/>
+                  </svg>
+                </button>
+
+                <button id="heart-quick-btn" class="icon-btn heart-btn" type="button" title="Send heart" aria-label="Send heart">
+                  <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9">
+                    <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/>
+                  </svg>
+                </button>
+
+                <button id="send-btn" class="send-link hidden" type="submit">Send</button>
+              </div>
+
+              <input id="image-file-input" type="file" accept="image/jpeg,image/png,image/gif,image/webp" hidden />
+              <input id="audio-file-input" type="file" accept="audio/webm,audio/ogg,audio/wav,audio/mpeg,audio/mp4,.mp3,.wav,.ogg,.webm,.m4a" hidden />
+            </form>
+          </footer>
+        </div>
+      </section>
+    </div>
+
+    <!-- NEW CHAT MODAL -->
+    <div id="new-chat-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3>New Message</h3>
+          <button id="close-new-chat" class="icon-btn" type="button">&times;</button>
+        </div>
+        <div class="modal-search">
+          <span>To:</span>
+          <input id="modal-user-search" type="search" placeholder="Search username or name..." autocomplete="off" />
+        </div>
+        <div id="modal-user-list" class="modal-user-list"></div>
+      </div>
+    </div>
+
+    <!-- PROFILE & SECURITY MODAL -->
+    <div id="profile-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card modal-profile">
+        <div class="modal-header">
+          <h3>Profile &amp; Security</h3>
+          <button id="close-profile-modal" class="icon-btn" type="button">&times;</button>
+        </div>
+        <div class="modal-body">
+          <div class="profile-avatar-row">
+            <div id="profile-modal-avatar" class="avatar avatar-lg"></div>
+            <div>
+              <button id="change-avatar-btn" class="btn-secondary" type="button">Change Photo</button>
+              <input id="avatar-file-input" type="file" accept="image/jpeg,image/png,image/gif,image/webp" hidden />
+              <p class="muted-hint">JPG, PNG, GIF or WebP up to 5 MB</p>
+            </div>
+          </div>
+
+          <form id="profile-form" class="modal-form">
+            <label class="field">
+              <span>Display Name</span>
+              <input id="profile-display-name" type="text" maxlength="50" required />
+            </label>
+            <label class="field">
+              <span>Bio</span>
+              <textarea id="profile-bio" rows="2" maxlength="160" placeholder="Add a short bio..."></textarea>
+            </label>
+            <button class="btn-primary btn-sm" type="submit">Save Profile</button>
+          </form>
+
+          <hr class="divider" />
+
+          <form id="password-form" class="modal-form">
+            <h4>Change Password</h4>
+            <label class="field">
+              <span>Current Password</span>
+              <input id="current-password" type="password" required />
+            </label>
+            <label class="field">
+              <span>New Password</span>
+              <input id="new-password" type="password" minlength="8" maxlength="128" required />
+            </label>
+            <div class="modal-footer-actions">
+              <button class="btn-secondary" type="submit">Update Password</button>
+              <button id="logout-all-btn" class="btn-danger" type="button">Log Out All Devices</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+
+    <!-- IMAGE LIGHTBOX -->
+    <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true">
+      <button id="lightbox-close" class="lightbox-close" type="button" aria-label="Close">&times;</button>
+      <img id="lightbox-img" alt="Full preview" />
+      <p id="lightbox-caption" class="lightbox-caption"></p>
+    </div>
+
+    <!-- TOAST -->
+    <div id="toast" class="toast hidden" role="status"></div>
+  </div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
+

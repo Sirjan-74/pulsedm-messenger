@@ -1,0 +1,266 @@
+const { test, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { WebSocket } = require('ws');
+const { createApp } = require('../src/app');
+
+let tmpDir;
+let appCtx;
+let baseUrl;
+let wsUrl;
+
+function extractCookie(res) {
+  const setCookie = res.headers.get('set-cookie');
+  if (!setCookie) return null;
+  return setCookie.split(';')[0];
+}
+
+async function apiReq(urlPath, { method = 'GET', cookie = '', body = null, headers = {}, csrf = true } = {}) {
+  const hdrs = { ...headers };
+  if (cookie) hdrs.Cookie = cookie;
+  if (csrf && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+    hdrs['X-Requested-With'] = 'XMLHttpRequest';
+  }
+  let payload = body;
+  if (body && !(body instanceof FormData) && typeof body === 'object') {
+    hdrs['Content-Type'] = 'application/json';
+    payload = JSON.stringify(body);
+  }
+  const res = await fetch(`${baseUrl}${urlPath}`, { method, headers: hdrs, body: payload });
+  const ct = res.headers.get('content-type') || '';
+  const data = ct.includes('application/json') ? await res.json() : await res.arrayBuffer();
+  return { res, data, cookie: extractCookie(res) };
+}
+
+function makeMinimalPngBuffer() {
+  return Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89
+  ]);
+}
+
+function makeMinimalWavBuffer() {
+  const buf = Buffer.alloc(48);
+  buf.write('RIFF', 0);
+  buf.writeUInt32LE(40, 4);
+  buf.write('WAVE', 8);
+  buf.write('fmt ', 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(8000, 24);
+  buf.writeUInt32LE(16000, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36);
+  buf.writeUInt32LE(4, 40);
+  return buf;
+}
+
+before(async () => {
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'instadm-test-'));
+  appCtx = createApp({
+    dbPath: path.join(tmpDir, 'test.db'),
+    uploadDir: path.join(tmpDir, 'uploads'),
+    secretFilePath: path.join(tmpDir, '.secret'),
+    disableRateLimit: true
+  });
+  await new Promise((resolve) => {
+    appCtx.server.listen(0, '127.0.0.1', resolve);
+  });
+  const addr = appCtx.server.address();
+  baseUrl = `http://127.0.0.1:${addr.port}`;
+  wsUrl = `ws://127.0.0.1:${addr.port}/ws`;
+});
+
+after(() => {
+  appCtx.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('signup, login, CSRF enforcement, and forged cookie rejection', async () => {
+  // Missing CSRF header rejected
+  const noCsrf = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    csrf: false,
+    body: { username: 'alice', displayName: 'Alice', email: 'alice@example.com', password: 'Password123!' }
+  });
+  assert.equal(noCsrf.res.status, 403);
+
+  // Valid signup
+  const signup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'alice', displayName: 'Alice', email: 'alice@example.com', password: 'Password123!' }
+  });
+  assert.equal(signup.res.status, 201);
+  assert.equal(signup.data.user.username, 'alice');
+  assert.ok(signup.cookie.startsWith('instadm_sid='));
+
+  // Duplicate signup fails
+  const dup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'alice', displayName: 'Alice 2', email: 'alice2@example.com', password: 'Password123!' }
+  });
+  assert.equal(dup.res.status, 409);
+
+  // Wrong password rejected
+  const badLogin = await apiReq('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'alice', password: 'wrongpassword' }
+  });
+  assert.equal(badLogin.res.status, 401);
+
+  // Forged cookie rejected
+  const forged = await apiReq('/api/auth/me', {
+    cookie: 'instadm_sid=deadbeef.deadbeef'
+  });
+  assert.equal(forged.res.status, 401);
+
+  // Valid login via email
+  const login = await apiReq('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'alice@example.com', password: 'Password123!' }
+  });
+  assert.equal(login.res.status, 200);
+  assert.equal(login.data.user.username, 'alice');
+});
+
+test('real-time WebSocket text, image, audio, reactions, and participant-only media security', async () => {
+  const aliceSignup = await apiReq('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'alice', password: 'Password123!' }
+  });
+  const aliceCookie = aliceSignup.cookie;
+
+  const bobSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'bob', displayName: 'Bob', email: 'bob@example.com', password: 'Password123!' }
+  });
+  const bobCookie = bobSignup.cookie;
+  const bobId = bobSignup.data.user.id;
+
+  const charlieSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'charlie', displayName: 'Charlie', email: 'charlie@example.com', password: 'Password123!' }
+  });
+  const charlieCookie = charlieSignup.cookie;
+
+  // Unauthenticated WS rejected
+  await assert.rejects(
+    new Promise((resolve, reject) => {
+      const badWs = new WebSocket(wsUrl);
+      badWs.on('open', () => resolve());
+      badWs.on('error', (err) => reject(err));
+      badWs.on('unexpected-response', () => reject(new Error('401')));
+    })
+  );
+
+  // Authenticated WS for Bob
+  const bobEvents = [];
+  const bobWs = new WebSocket(wsUrl, { headers: { Cookie: bobCookie } });
+  await new Promise((resolve) => bobWs.on('open', resolve));
+  bobWs.on('message', (raw) => bobEvents.push(JSON.parse(raw.toString('utf8'))));
+
+  // Alice starts conversation with Bob
+  const convRes = await apiReq('/api/conversations', {
+    method: 'POST',
+    cookie: aliceCookie,
+    body: { userId: bobId }
+  });
+  assert.equal(convRes.res.status, 201);
+  const convId = convRes.data.conversation.id;
+
+  // Alice sends text message
+  const txtRes = await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: aliceCookie,
+    body: { type: 'text', body: 'Hey Bob! Secure check.' }
+  });
+  assert.equal(txtRes.res.status, 201);
+  const msgId = txtRes.data.message.id;
+
+  // Wait briefly for WS delivery to Bob
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(bobEvents.some((e) => e.type === 'message:new' && e.message.id === msgId));
+
+  // Bob reacts to message
+  const reactRes = await apiReq(`/api/messages/${msgId}/react`, {
+    method: 'POST',
+    cookie: bobCookie,
+    body: { emoji: '❤️' }
+  });
+  assert.equal(reactRes.res.status, 200);
+  assert.deepEqual(reactRes.data.reactions['❤️'], [bobId]);
+
+  // Spoofed malicious HTML pretending to be PNG is rejected
+  const spoofForm = new FormData();
+  spoofForm.append('type', 'image');
+  spoofForm.append('file', new Blob(['<script>alert(1)</script>'], { type: 'image/png' }), 'evil.png');
+  const spoofRes = await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: aliceCookie,
+    body: spoofForm
+  });
+  assert.equal(spoofRes.res.status, 400);
+
+  // Valid PNG upload succeeds
+  const imgForm = new FormData();
+  imgForm.append('type', 'image');
+  imgForm.append('body', 'Look at this');
+  imgForm.append('file', new Blob([makeMinimalPngBuffer()], { type: 'image/png' }), 'photo.png');
+  const imgRes = await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: aliceCookie,
+    body: imgForm
+  });
+  assert.equal(imgRes.res.status, 201);
+  const imageMediaUrl = imgRes.data.message.media.url;
+
+  // Bob (participant) can view image; Charlie (non-participant) gets 403
+  const bobFetchImg = await apiReq(imageMediaUrl, { cookie: bobCookie });
+  assert.equal(bobFetchImg.res.status, 200);
+  const charlieFetchImg = await apiReq(imageMediaUrl, { cookie: charlieCookie });
+  assert.equal(charlieFetchImg.res.status, 403);
+
+  // Valid WAV audio upload + Range request check
+  const audioForm = new FormData();
+  audioForm.append('type', 'audio');
+  audioForm.append('durationMs', '1400');
+  audioForm.append('file', new Blob([makeMinimalWavBuffer()], { type: 'audio/wav' }), 'voice.wav');
+  const audioRes = await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: aliceCookie,
+    body: audioForm
+  });
+  assert.equal(audioRes.res.status, 201);
+  const audioUrl = audioRes.data.message.media.url;
+
+  const rangeRes = await apiReq(audioUrl, {
+    cookie: bobCookie,
+    headers: { Range: 'bytes=0-15' }
+  });
+  assert.equal(rangeRes.res.status, 206);
+  assert.equal(rangeRes.res.headers.get('content-range'), 'bytes 0-15/48');
+
+  // Alice unsends image message -> media deleted & returns 404
+  const delRes = await apiReq(`/api/messages/${imgRes.data.message.id}`, {
+    method: 'DELETE',
+    cookie: aliceCookie
+  });
+  assert.equal(delRes.res.status, 200);
+  const afterDelMedia = await apiReq(imageMediaUrl, { cookie: bobCookie });
+  assert.equal(afterDelMedia.res.status, 404);
+
+  // Logout revokes session
+  const logoutRes = await apiReq('/api/auth/logout', { method: 'POST', cookie: aliceCookie });
+  assert.equal(logoutRes.res.status, 200);
+  const meAfterLogout = await apiReq('/api/auth/me', { cookie: aliceCookie });
+  assert.equal(meAfterLogout.res.status, 401);
+
+  bobWs.close();
+});
+

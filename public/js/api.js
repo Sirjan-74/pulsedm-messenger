@@ -1,0 +1,99 @@
+async function request(url, options = {}) {
+  const headers = new Headers(options.headers || {});
+  const method = (options.method || 'GET').toUpperCase();
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+    headers.set('X-Requested-With', 'XMLHttpRequest');
+  }
+  if (options.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  const res = await fetch(url, {
+    ...options,
+    method,
+    headers,
+    credentials: 'same-origin'
+  });
+
+  const contentType = res.headers.get('content-type') || '';
+  const data = contentType.includes('application/json') ? await res.json() : null;
+  if (!res.ok) {
+    const err = new Error(data?.error || `Request failed (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+export const api = {
+  me: () => request('/api/auth/me'),
+  login: (identifier, password) =>
+    request('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ identifier, password })
+    }),
+  signup: (payload) =>
+    request('/api/auth/signup', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
+  logout: () => request('/api/auth/logout', { method: 'POST' }),
+  logoutAll: () => request('/api/auth/logout-all', { method: 'POST' }),
+
+  updateProfile: (displayName, bio) =>
+    request('/api/profile', {
+      method: 'PATCH',
+      body: JSON.stringify({ displayName, bio })
+    }),
+  updatePassword: (currentPassword, newPassword) =>
+    request('/api/profile/password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword })
+    }),
+  uploadAvatar: (file) => {
+    const fd = new FormData();
+    fd.append('avatar', file);
+    return request('/api/profile/avatar', { method: 'POST', body: fd });
+  },
+
+  searchUsers: (q = '') => request(`/api/users?q=${encodeURIComponent(q)}`),
+  getConversations: () => request('/api/conversations'),
+  createConversation: (userId) =>
+    request('/api/conversations', {
+      method: 'POST',
+      body: JSON.stringify({ userId })
+    }),
+  getMessages: (conversationId) =>
+    request(`/api/conversations/${encodeURIComponent(conversationId)}/messages`),
+  markRead: (conversationId) =>
+    request(`/api/conversations/${encodeURIComponent(conversationId)}/read`, { method: 'POST' }),
+
+  sendText: (conversationId, body, replyToId = null) =>
+    request(`/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ type: 'text', body, replyToId })
+    }),
+
+  sendMedia: (conversationId, type, file, { body = '', replyToId = null, durationMs = 0 } = {}) => {
+    const fd = new FormData();
+    fd.append('type', type);
+    fd.append('file', file);
+    if (body) fd.append('body', body);
+    if (replyToId) fd.append('replyToId', replyToId);
+    if (durationMs) fd.append('durationMs', String(durationMs));
+    return request(`/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
+      method: 'POST',
+      body: fd
+    });
+  },
+
+  reactMessage: (messageId, emoji) =>
+    request(`/api/messages/${encodeURIComponent(messageId)}/react`, {
+      method: 'POST',
+      body: JSON.stringify({ emoji })
+    }),
+
+  deleteMessage: (messageId) =>
+    request(`/api/messages/${encodeURIComponent(messageId)}`, { method: 'DELETE' })
+};
+
