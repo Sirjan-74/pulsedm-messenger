@@ -21,6 +21,8 @@ const state = {
   recorder: null,
   recInterval: null,
   recBars: [],
+  infoDrawerOpen: false,
+  notificationsEnabled: localStorage.getItem('instadm_notif') !== 'off',
   theme: localStorage.getItem('instadm_theme') || 'dark'
 };
 
@@ -218,9 +220,15 @@ function handleWsEvent(ev) {
 
     if (state.activeConvId === msg.conversationId) {
       renderMessages();
+      if (state.infoDrawerOpen && (msg.type === 'image' || msg.type === 'audio')) {
+        loadSharedMedia(msg.conversationId);
+      }
       if (msg.senderId !== state.user.id) {
         api.markRead(msg.conversationId).catch(() => {});
       }
+    }
+    if (msg.senderId !== state.user.id && (document.hidden || state.activeConvId !== msg.conversationId)) {
+      notifyIncomingMessage(msg);
     }
     loadConversations();
   } else if (ev.type === 'message:reaction') {
@@ -262,6 +270,24 @@ function handleWsEvent(ev) {
   } else if (ev.type === 'note:updated') {
     loadNotes();
   } else if (ev.type === 'conversation:new') {
+    loadConversations();
+  } else if (ev.type === 'conversation:vanish') {
+    const conv = state.conversations.find((c) => c.id === ev.conversationId);
+    if (conv) conv.vanishMode = Boolean(ev.vanishMode);
+    if (state.activeConvId === ev.conversationId) {
+      syncVanishUI(Boolean(ev.vanishMode));
+      showToast(ev.vanishMode ? `${ev.toggledBy} turned on Vanish Mode` : `${ev.toggledBy} turned off Vanish Mode`);
+    }
+  } else if (ev.type === 'vanish:cleared') {
+    const list = state.messagesByConv.get(ev.conversationId);
+    if (list && Array.isArray(ev.messageIds)) {
+      const dead = new Set(ev.messageIds);
+      state.messagesByConv.set(ev.conversationId, list.filter((m) => !dead.has(m.id)));
+      if (state.activeConvId === ev.conversationId) {
+        renderMessages();
+        if (state.infoDrawerOpen) loadSharedMedia(ev.conversationId);
+      }
+    }
     loadConversations();
   } else if (ev.type === 'presence') {
     for (const c of state.conversations) {
@@ -472,6 +498,14 @@ function renderConversationList() {
 }
 
 async function openConversation(convId) {
+  const previousConvId = state.activeConvId;
+  if (previousConvId && previousConvId !== convId) {
+    const prev = state.conversations.find((c) => c.id === previousConvId);
+    if (prev?.vanishMode) {
+      api.clearVanish(previousConvId).catch(() => {});
+    }
+  }
+
   state.activeConvId = convId;
   clearReply();
   clearStagedMedia();
@@ -483,6 +517,7 @@ async function openConversation(convId) {
   if (conv) {
     conv.unreadCount = 0;
     updateActiveHeader(conv);
+    syncVanishUI(Boolean(conv.vanishMode));
   }
   renderConversationList();
 
@@ -493,9 +528,20 @@ async function openConversation(convId) {
     state.messagesByConv.set(convId, data.messages || []);
     renderMessages();
     scrollMessagesToBottom();
+    if (state.infoDrawerOpen) {
+      populateInfoDrawer(conv);
+    }
   } catch (err) {
     showToast(err.message);
   }
+}
+
+function syncVanishUI(enabled) {
+  el('vanish-toggle-btn').classList.toggle('active', enabled);
+  el('vanish-btn-label').textContent = enabled ? 'Vanish On' : 'Vanish';
+  el('vanish-banner').classList.toggle('hidden', !enabled);
+  el('chat-active').classList.toggle('vanish-active', enabled);
+  el('message-input').placeholder = enabled ? 'Vanish message (disappears after seen)...' : 'Message...';
 }
 
 function updateActiveHeader(conv) {
@@ -616,7 +662,8 @@ function renderMessages() {
 
     const bubble = document.createElement('div');
     bubble.className = 'msg-bubble';
-    bubble.title = formatClock(msg.createdAt);
+    if (msg.isVanish && !msg.isDeleted) bubble.classList.add('vanish-msg');
+    bubble.title = msg.isVanish ? `${formatClock(msg.createdAt)} · Vanish Mode` : formatClock(msg.createdAt);
 
     if (msg.isDeleted) {
       bubble.classList.add('deleted');
@@ -1039,10 +1086,160 @@ function openLightbox(url, caption) {
   el('lightbox').classList.remove('hidden');
 }
 
+function playNotificationChime() {
+  if (!state.notificationsEnabled) return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(784, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(1046.5, ctx.currentTime + 0.09);
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.22);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.24);
+    setTimeout(() => ctx.close().catch(() => {}), 350);
+  } catch {
+    // ignore autoplay restriction
+  }
+}
+
+function notifyIncomingMessage(msg) {
+  playNotificationChime();
+  if (!state.notificationsEnabled || !document.hidden) return;
+  if ('Notification' in window && Notification.permission === 'granted') {
+    const title = msg.sender?.displayName || 'New message';
+    new Notification(title, { body: previewText(msg) });
+  }
+}
+
+function updateNotifButtonUI() {
+  const btn = el('notif-toggle-btn');
+  if (!btn) return;
+  btn.classList.toggle('notif-on', state.notificationsEnabled);
+  btn.title = state.notificationsEnabled ? 'Alerts On (click to mute)' : 'Alerts Muted (click to enable)';
+}
+
+function toggleInfoDrawer(forceState = null) {
+  const next = forceState !== null ? forceState : !state.infoDrawerOpen;
+  state.infoDrawerOpen = next;
+  el('chat-info-drawer').classList.toggle('hidden', !next);
+  if (next && state.activeConvId) {
+    const conv = state.conversations.find((c) => c.id === state.activeConvId);
+    populateInfoDrawer(conv);
+  }
+}
+
+function populateInfoDrawer(conv) {
+  if (!conv) return;
+  const disp = getConvDisplay(conv);
+  renderAvatar(el('info-avatar'), disp.avatarUser, false);
+  el('info-title').textContent = disp.title;
+  el('info-subtitle').textContent = conv.isGroup ? disp.subtitle : (conv.otherUser?.bio || disp.subtitle);
+
+  el('chat-search-input').value = '';
+  el('chat-search-results').innerHTML = '';
+
+  const membersSec = el('info-members-section');
+  const membersList = el('info-members-list');
+  if (conv.isGroup && Array.isArray(conv.members)) {
+    membersSec.classList.remove('hidden');
+    membersList.innerHTML = '';
+    for (const m of conv.members) {
+      const row = document.createElement('div');
+      row.className = 'member-mini';
+      const av = document.createElement('div');
+      av.className = 'avatar';
+      renderAvatar(av, m, true);
+      const label = document.createElement('span');
+      label.textContent = `${m.displayName} (@${m.username})`;
+      row.append(av, label);
+      membersList.appendChild(row);
+    }
+  } else {
+    membersSec.classList.add('hidden');
+  }
+
+  loadSharedMedia(conv.id);
+}
+
+async function loadSharedMedia(convId) {
+  const grid = el('shared-photos-grid');
+  const audioList = el('shared-audio-list');
+  grid.innerHTML = '';
+  audioList.innerHTML = '';
+  try {
+    const data = await api.getSharedMedia(convId);
+    const items = data.items || [];
+    const photos = items.filter((m) => m.type === 'image' && m.media);
+    const audios = items.filter((m) => m.type === 'audio' && m.media);
+
+    if (photos.length === 0) {
+      grid.innerHTML = '<p class="muted-hint" style="grid-column:1/-1">No shared photos yet.</p>';
+    } else {
+      for (const p of photos) {
+        const img = document.createElement('img');
+        img.src = p.media.url;
+        img.alt = p.body || 'Shared photo';
+        img.loading = 'lazy';
+        img.addEventListener('click', () => openLightbox(p.media.url, p.body));
+        grid.appendChild(img);
+      }
+    }
+
+    if (audios.length === 0) {
+      audioList.innerHTML = '<p class="muted-hint">No voice or audio messages yet.</p>';
+    } else {
+      for (const a of audios) {
+        const card = document.createElement('div');
+        card.className = 'shared-audio-card';
+        card.appendChild(createVoicePlayerEl(a.media));
+        audioList.appendChild(card);
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function runInChatSearch(query) {
+  const box = el('chat-search-results');
+  box.innerHTML = '';
+  const q = query.trim().toLowerCase();
+  if (!q || !state.activeConvId) return;
+
+  const msgs = (state.messagesByConv.get(state.activeConvId) || [])
+    .filter((m) => !m.isDeleted && m.body && m.body.toLowerCase().includes(q));
+
+  if (msgs.length === 0) {
+    box.innerHTML = '<p class="muted-hint">No matching messages.</p>';
+    return;
+  }
+
+  for (const m of msgs.slice(-20).reverse()) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'search-hit';
+    const who = m.senderId === state.user.id ? 'You' : (m.sender?.displayName || 'Peer');
+    btn.textContent = `${who} (${formatClock(m.createdAt)}): ${m.body}`;
+    btn.addEventListener('click', () => {
+      toggleInfoDrawer(false);
+      showToast(`Found: "${m.body.slice(0, 60)}"`);
+    });
+    box.appendChild(btn);
+  }
+}
+
 // --- EVENT WIRING ---
 
 function init() {
   applyTheme(state.theme);
+  updateNotifButtonUI();
 
   // Auth tabs & password toggles
   el('tab-login').addEventListener('click', () => switchAuthTab('login'));
@@ -1085,6 +1282,15 @@ function init() {
   });
 
   // Top sidebar actions
+  el('notif-toggle-btn').addEventListener('click', async () => {
+    state.notificationsEnabled = !state.notificationsEnabled;
+    localStorage.setItem('instadm_notif', state.notificationsEnabled ? 'on' : 'off');
+    updateNotifButtonUI();
+    if (state.notificationsEnabled && 'Notification' in window && Notification.permission === 'default') {
+      await Notification.requestPermission().catch(() => {});
+    }
+    showToast(state.notificationsEnabled ? 'Message alerts enabled.' : 'Message alerts muted.');
+  });
   el('theme-toggle-btn').addEventListener('click', () => {
     applyTheme(state.theme === 'dark' ? 'light' : 'dark');
   });
@@ -1137,6 +1343,37 @@ function init() {
 
   el('mobile-back-btn').addEventListener('click', () => {
     el('chat-view').classList.remove('mobile-chat-open');
+    const active = state.conversations.find((c) => c.id === state.activeConvId);
+    if (active?.vanishMode) api.clearVanish(active.id).catch(() => {});
+  });
+
+  // Vanish mode & Details drawer
+  const handleVanishToggle = async (forceVal = null) => {
+    if (!state.activeConvId) return;
+    const conv = state.conversations.find((c) => c.id === state.activeConvId);
+    const nextVal = forceVal !== null ? forceVal : !Boolean(conv?.vanishMode);
+    try {
+      await api.toggleVanish(state.activeConvId, nextVal);
+    } catch (err) {
+      showToast(err.message);
+    }
+  };
+  el('vanish-toggle-btn').addEventListener('click', () => handleVanishToggle());
+  el('vanish-off-inline').addEventListener('click', () => handleVanishToggle(false));
+  el('info-drawer-btn').addEventListener('click', () => toggleInfoDrawer());
+  el('close-info-drawer').addEventListener('click', () => toggleInfoDrawer(false));
+  el('chat-search-input').addEventListener('input', (e) => runInChatSearch(e.target.value));
+  el('media-tab-photos').addEventListener('click', () => {
+    el('media-tab-photos').classList.add('active');
+    el('media-tab-audio').classList.remove('active');
+    el('shared-photos-grid').classList.remove('hidden');
+    el('shared-audio-list').classList.add('hidden');
+  });
+  el('media-tab-audio').addEventListener('click', () => {
+    el('media-tab-audio').classList.add('active');
+    el('media-tab-photos').classList.remove('active');
+    el('shared-audio-list').classList.remove('hidden');
+    el('shared-photos-grid').classList.add('hidden');
   });
 
   // Sidebar live search (filters convs + finds users)

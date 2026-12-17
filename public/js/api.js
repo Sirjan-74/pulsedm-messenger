@@ -79,6 +79,15 @@ export const api = {
     request(`/api/conversations/${encodeURIComponent(conversationId)}/messages`),
   markRead: (conversationId) =>
     request(`/api/conversations/${encodeURIComponent(conversationId)}/read`, { method: 'POST' }),
+  toggleVanish: (conversationId, enabled) =>
+    request(`/api/conversations/${encodeURIComponent(conversationId)}/vanish`, {
+      method: 'POST',
+      body: JSON.stringify({ enabled })
+    }),
+  clearVanish: (conversationId) =>
+    request(`/api/conversations/${encodeURIComponent(conversationId)}/vanish/clear`, { method: 'POST' }),
+  getSharedMedia: (conversationId) =>
+    request(`/api/conversations/${encodeURIComponent(conversationId)}/media`),
 
   sendText: (conversationId, body, replyToId = null) =>
     request(`/api/conversations/${encodeURIComponent(conversationId)}/messages`, {

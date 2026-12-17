@@ -150,6 +150,7 @@ function createApp(options = {}) {
       id: conv.id,
       isGroup: Boolean(conv.is_group),
       title: conv.is_group ? (conv.title || 'Group Chat') : (otherUser?.displayName || 'Chat'),
+      vanishMode: Boolean(conv.vanish_mode),
       avatarColor: conv.is_group ? pickAvatarColor(conv.id) : (otherUser?.avatarColor || pickAvatarColor(conv.id)),
       members,
       otherUser,
@@ -157,6 +158,33 @@ function createApp(options = {}) {
       unreadCount: unread ? unread.count : 0,
       updatedAt: conv.updated_at
     };
+  }
+
+  function purgeSeenVanishMessages(conversationId) {
+    const vanishRows = db.prepare(`
+      SELECT id, media_id FROM messages
+      WHERE conversation_id = ? AND is_vanish = 1 AND read_at IS NOT NULL
+    `).all(conversationId);
+    if (vanishRows.length === 0) return [];
+
+    const clearedIds = vanishRows.map((r) => r.id);
+    for (const r of vanishRows) {
+      if (r.media_id) {
+        const media = db.prepare('SELECT id, stored_name FROM media_files WHERE id = ?').get(r.media_id);
+        if (media) {
+          fs.rmSync(path.join(uploadDir, media.stored_name), { force: true });
+          db.prepare('DELETE FROM media_files WHERE id = ?').run(media.id);
+        }
+      }
+      db.prepare('DELETE FROM messages WHERE id = ?').run(r.id);
+    }
+
+    emitToConversation(conversationId, {
+      type: 'vanish:cleared',
+      conversationId,
+      messageIds: clearedIds
+    });
+    return clearedIds;
   }
 
   function resolveSessionUser(rawToken) {
@@ -686,6 +714,55 @@ function createApp(options = {}) {
     return res.json({ ok: true, updated: result.changes });
   });
 
+  app.post('/api/conversations/:id/vanish', requireAuth, (req, res) => {
+    const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(req.params.id);
+    if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
+    if (!isConversationParticipant(db, conv, req.user.id)) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
+    const enabled = Boolean(req.body?.enabled);
+    db.prepare('UPDATE conversations SET vanish_mode = ? WHERE id = ?').run(enabled ? 1 : 0, conv.id);
+
+    let clearedIds = [];
+    if (!enabled) {
+      clearedIds = purgeSeenVanishMessages(conv.id);
+    }
+
+    emitToConversation(conv.id, {
+      type: 'conversation:vanish',
+      conversationId: conv.id,
+      vanishMode: enabled,
+      toggledBy: req.user.display_name
+    });
+
+    return res.json({ vanishMode: enabled, clearedIds });
+  });
+
+  app.post('/api/conversations/:id/vanish/clear', requireAuth, (req, res) => {
+    const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(req.params.id);
+    if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
+    if (!isConversationParticipant(db, conv, req.user.id)) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
+    const clearedIds = purgeSeenVanishMessages(conv.id);
+    return res.json({ clearedIds });
+  });
+
+  app.get('/api/conversations/:id/media', requireAuth, (req, res) => {
+    const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(req.params.id);
+    if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
+    if (!isConversationParticipant(db, conv, req.user.id)) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
+    const rows = db.prepare(`
+      SELECT * FROM messages
+      WHERE conversation_id = ? AND is_deleted = 0 AND media_id IS NOT NULL AND type IN ('image', 'audio')
+      ORDER BY created_at DESC
+      LIMIT 100
+    `).all(conv.id);
+    return res.json({ items: rows.map((r) => formatMessageRow(db, r)) });
+  });
+
   // Conditionally apply multer only when multipart/form-data is sent
   function maybeMultipart(req, res, next) {
     const ct = req.headers['content-type'] || '';
@@ -765,10 +842,11 @@ function createApp(options = {}) {
 
     const msgId = crypto.randomUUID();
     const now = Date.now();
+    const isVanish = conv.vanish_mode ? 1 : 0;
     db.prepare(`
-      INSERT INTO messages (id, conversation_id, sender_id, type, body, media_id, reply_to_id, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(msgId, conv.id, req.user.id, msgType, bodyText, mediaId, replyToId, now);
+      INSERT INTO messages (id, conversation_id, sender_id, type, body, media_id, reply_to_id, is_vanish, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(msgId, conv.id, req.user.id, msgType, bodyText, mediaId, replyToId, isVanish, now);
 
     db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(now, conv.id);
 

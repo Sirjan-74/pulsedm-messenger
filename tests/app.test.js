@@ -328,3 +328,65 @@ test('24-hour inbox notes and multi-member group chats', async () => {
   const delNote = await apiReq('/api/notes', { method: 'DELETE', cookie: bobCookie });
   assert.equal(delNote.res.status, 200);
 });
+
+test('vanish mode disappears seen messages and shared media endpoint works', async () => {
+  const aliceLogin = await apiReq('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'alice', password: 'Password123!' }
+  });
+  const aliceCookie = aliceLogin.cookie;
+
+  const bobLogin = await apiReq('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'bob', password: 'Password123!' }
+  });
+  const bobCookie = bobLogin.cookie;
+  const bobId = bobLogin.data.user.id;
+
+  const convRes = await apiReq('/api/conversations', {
+    method: 'POST',
+    cookie: aliceCookie,
+    body: { userId: bobId }
+  });
+  const convId = convRes.data.conversation.id;
+
+  // Enable Vanish Mode
+  const vanishOn = await apiReq(`/api/conversations/${convId}/vanish`, {
+    method: 'POST',
+    cookie: aliceCookie,
+    body: { enabled: true }
+  });
+  assert.equal(vanishOn.res.status, 200);
+  assert.equal(vanishOn.data.vanishMode, true);
+
+  // Alice sends a vanish message
+  const vMsg = await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: aliceCookie,
+    body: { type: 'text', body: 'Secret vanish message' }
+  });
+  assert.equal(vMsg.res.status, 201);
+  assert.equal(vMsg.data.message.isVanish, true);
+  const vMsgId = vMsg.data.message.id;
+
+  // Bob reads messages (marks vanish message as seen)
+  const bobRead = await apiReq(`/api/conversations/${convId}/messages`, { cookie: bobCookie });
+  assert.ok(bobRead.data.messages.some((m) => m.id === vMsgId));
+
+  // Turn off Vanish Mode -> seen vanish message is purged
+  const vanishOff = await apiReq(`/api/conversations/${convId}/vanish`, {
+    method: 'POST',
+    cookie: bobCookie,
+    body: { enabled: false }
+  });
+  assert.equal(vanishOff.res.status, 200);
+  assert.ok(vanishOff.data.clearedIds.includes(vMsgId));
+
+  const afterClear = await apiReq(`/api/conversations/${convId}/messages`, { cookie: aliceCookie });
+  assert.ok(!afterClear.data.messages.some((m) => m.id === vMsgId));
+
+  // Shared media endpoint returns remaining audio message from earlier test
+  const mediaRes = await apiReq(`/api/conversations/${convId}/media`, { cookie: aliceCookie });
+  assert.equal(mediaRes.res.status, 200);
+  assert.ok(mediaRes.data.items.some((m) => m.type === 'audio'));
+});

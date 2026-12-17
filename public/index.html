@@ -95,6 +95,12 @@
             </span>
           </button>
           <div class="header-actions">
+            <button id="notif-toggle-btn" class="icon-btn" type="button" title="Notification Sound &amp; Alerts" aria-label="Toggle notification alerts">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/>
+                <path d="M13.73 21a2 2 0 0 1-3.46 0"/>
+              </svg>
+            </button>
             <button id="theme-toggle-btn" class="icon-btn" type="button" title="Toggle Dark/Light Mode" aria-label="Toggle theme">
               <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
                 <circle cx="12" cy="12" r="5"/>
@@ -167,118 +173,173 @@
               </div>
             </div>
             <div class="chat-header-right">
-              <span class="secure-pill" title="Participant-locked media &amp; authenticated WebSocket">
-                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2">
-                  <rect x="3" y="11" width="18" height="11" rx="2"/>
-                  <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+              <button id="vanish-toggle-btn" class="vanish-btn" type="button" title="Toggle Vanish Mode (disappearing messages)">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M12 2a7 7 0 0 0-7 7v11l3-2 2 2 2-2 2 2 2-2 3 2V9a7 7 0 0 0-7-7z"/>
+                  <circle cx="9.5" cy="10" r="1"/>
+                  <circle cx="14.5" cy="10" r="1"/>
                 </svg>
-                Secured
-              </span>
+                <span id="vanish-btn-label">Vanish</span>
+              </button>
+              <button id="info-drawer-btn" class="icon-btn" type="button" title="Chat Details &amp; Shared Media" aria-label="Chat info">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+                  <circle cx="12" cy="12" r="10"/>
+                  <line x1="12" y1="16" x2="12" y2="12"/>
+                  <line x1="12" y1="8" x2="12.01" y2="8"/>
+                </svg>
+              </button>
             </div>
           </header>
 
-          <div id="messages-scroll" class="messages-scroll">
-            <div id="messages-list" class="messages-list"></div>
-            <div id="typing-indicator" class="typing-row hidden">
-              <div class="typing-bubble">
-                <span></span><span></span><span></span>
-              </div>
-            </div>
+          <div id="vanish-banner" class="vanish-banner hidden">
+            <span>Vanish Mode is on — seen messages disappear when you leave chat or turn it off.</span>
+            <button id="vanish-off-inline" type="button">Turn off</button>
           </div>
 
-          <!-- Drop overlay for images -->
-          <div id="drop-overlay" class="drop-overlay hidden">
-            <div class="drop-card">Drop image to attach</div>
+          <div class="chat-body-split">
+            <div class="chat-main-col">
+              <div id="messages-scroll" class="messages-scroll">
+                <div id="messages-list" class="messages-list"></div>
+                <div id="typing-indicator" class="typing-row hidden">
+                  <div class="typing-bubble">
+                    <span></span><span></span><span></span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Drop overlay for images -->
+              <div id="drop-overlay" class="drop-overlay hidden">
+                <div class="drop-card">Drop image to attach</div>
+              </div>
+
+              <!-- Composer area -->
+              <footer class="composer-wrap">
+                <!-- Reply banner -->
+                <div id="reply-banner" class="reply-banner hidden">
+                  <div class="reply-banner-text">
+                    <small id="reply-banner-label"></small>
+                    <span id="reply-banner-snippet"></span>
+                  </div>
+                  <button id="cancel-reply-btn" class="icon-btn" type="button" aria-label="Cancel reply">&times;</button>
+                </div>
+
+                <!-- Staged media preview -->
+                <div id="staged-media-banner" class="staged-banner hidden">
+                  <div id="staged-preview-content" class="staged-preview-content"></div>
+                  <button id="cancel-media-btn" class="icon-btn" type="button" aria-label="Remove attachment">&times;</button>
+                </div>
+
+                <!-- Voice recording bar -->
+                <div id="recording-bar" class="recording-bar hidden">
+                  <button id="rec-cancel-btn" class="icon-btn danger" type="button" title="Discard recording" aria-label="Discard recording">
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+                      <polyline points="3 6 5 6 21 6"/>
+                      <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+                    </svg>
+                  </button>
+                  <div class="rec-live">
+                    <span class="rec-dot"></span>
+                    <span id="rec-timer" class="rec-timer">0:00</span>
+                    <div id="rec-bars" class="rec-bars"></div>
+                  </div>
+                  <button id="rec-send-btn" class="btn-send-pill" type="button">Send Voice</button>
+                </div>
+
+                <!-- Default composer pill -->
+                <form id="composer-form" class="composer-pill">
+                  <div class="emoji-anchor">
+                    <button id="emoji-toggle-btn" class="icon-btn" type="button" title="Insert emoji" aria-label="Insert emoji">
+                      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9">
+                        <circle cx="12" cy="12" r="10"/>
+                        <path d="M8 14s1.5 2 4 2 4-2 4-2"/>
+                        <line x1="9" y1="9" x2="9.01" y2="9"/>
+                        <line x1="15" y1="9" x2="15.01" y2="9"/>
+                      </svg>
+                    </button>
+                    <div id="emoji-popover" class="emoji-popover hidden"></div>
+                  </div>
+
+                  <input id="message-input" type="text" placeholder="Message..." maxlength="2000" autocomplete="off" />
+
+                  <div class="composer-tools">
+                    <button id="mic-btn" class="icon-btn" type="button" title="Record voice note" aria-label="Record voice note">
+                      <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9">
+                        <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
+                        <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                        <line x1="12" y1="19" x2="12" y2="23"/>
+                        <line x1="8" y1="23" x2="16" y2="23"/>
+                      </svg>
+                    </button>
+
+                    <button id="audio-upload-btn" class="icon-btn" type="button" title="Send audio file" aria-label="Send audio file">
+                      <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9">
+                        <path d="M9 18V5l12-2v13"/>
+                        <circle cx="6" cy="18" r="3"/>
+                        <circle cx="18" cy="16" r="3"/>
+                      </svg>
+                    </button>
+
+                    <button id="image-upload-btn" class="icon-btn" type="button" title="Send image" aria-label="Send image">
+                      <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9">
+                        <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
+                        <circle cx="8.5" cy="8.5" r="1.5"/>
+                        <polyline points="21 15 16 10 5 21"/>
+                      </svg>
+                    </button>
+
+                    <button id="heart-quick-btn" class="icon-btn heart-btn" type="button" title="Send heart" aria-label="Send heart">
+                      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9">
+                        <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/>
+                      </svg>
+                    </button>
+
+                    <button id="send-btn" class="send-link hidden" type="submit">Send</button>
+                  </div>
+
+                  <input id="image-file-input" type="file" accept="image/jpeg,image/png,image/gif,image/webp" hidden />
+                  <input id="audio-file-input" type="file" accept="audio/webm,audio/ogg,audio/wav,audio/mpeg,audio/mp4,.mp3,.wav,.ogg,.webm,.m4a" hidden />
+                </form>
+              </footer>
+            </div>
+
+            <!-- CHAT INFO & SHARED MEDIA DRAWER -->
+            <aside id="chat-info-drawer" class="info-drawer hidden">
+              <div class="info-drawer-header">
+                <h3>Details</h3>
+                <button id="close-info-drawer" class="icon-btn" type="button">&times;</button>
+              </div>
+              <div class="info-drawer-body">
+                <div class="info-profile-card">
+                  <div id="info-avatar" class="avatar avatar-lg"></div>
+                  <strong id="info-title"></strong>
+                  <small id="info-subtitle" class="muted-hint"></small>
+                </div>
+
+                <div class="info-section">
+                  <label class="field">
+                    <span>Search in conversation</span>
+                    <input id="chat-search-input" type="search" placeholder="Search messages..." autocomplete="off" />
+                  </label>
+                  <div id="chat-search-results" class="chat-search-results"></div>
+                </div>
+
+                <div id="info-members-section" class="info-section hidden">
+                  <h4>Members</h4>
+                  <div id="info-members-list" class="info-members-list"></div>
+                </div>
+
+                <div class="info-section">
+                  <h4>Shared Media</h4>
+                  <div class="media-tabs">
+                    <button id="media-tab-photos" class="media-tab active" type="button">Photos</button>
+                    <button id="media-tab-audio" class="media-tab" type="button">Audio</button>
+                  </div>
+                  <div id="shared-photos-grid" class="shared-photos-grid"></div>
+                  <div id="shared-audio-list" class="shared-audio-list hidden"></div>
+                </div>
+              </div>
+            </aside>
           </div>
-
-          <!-- Composer area -->
-          <footer class="composer-wrap">
-            <!-- Reply banner -->
-            <div id="reply-banner" class="reply-banner hidden">
-              <div class="reply-banner-text">
-                <small id="reply-banner-label"></small>
-                <span id="reply-banner-snippet"></span>
-              </div>
-              <button id="cancel-reply-btn" class="icon-btn" type="button" aria-label="Cancel reply">&times;</button>
-            </div>
-
-            <!-- Staged media preview -->
-            <div id="staged-media-banner" class="staged-banner hidden">
-              <div id="staged-preview-content" class="staged-preview-content"></div>
-              <button id="cancel-media-btn" class="icon-btn" type="button" aria-label="Remove attachment">&times;</button>
-            </div>
-
-            <!-- Voice recording bar -->
-            <div id="recording-bar" class="recording-bar hidden">
-              <button id="rec-cancel-btn" class="icon-btn danger" type="button" title="Discard recording" aria-label="Discard recording">
-                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
-                  <polyline points="3 6 5 6 21 6"/>
-                  <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
-                </svg>
-              </button>
-              <div class="rec-live">
-                <span class="rec-dot"></span>
-                <span id="rec-timer" class="rec-timer">0:00</span>
-                <div id="rec-bars" class="rec-bars"></div>
-              </div>
-              <button id="rec-send-btn" class="btn-send-pill" type="button">Send Voice</button>
-            </div>
-
-            <!-- Default composer pill -->
-            <form id="composer-form" class="composer-pill">
-              <div class="emoji-anchor">
-                <button id="emoji-toggle-btn" class="icon-btn" type="button" title="Insert emoji" aria-label="Insert emoji">
-                  <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9">
-                    <circle cx="12" cy="12" r="10"/>
-                    <path d="M8 14s1.5 2 4 2 4-2 4-2"/>
-                    <line x1="9" y1="9" x2="9.01" y2="9"/>
-                    <line x1="15" y1="9" x2="15.01" y2="9"/>
-                  </svg>
-                </button>
-                <div id="emoji-popover" class="emoji-popover hidden"></div>
-              </div>
-
-              <input id="message-input" type="text" placeholder="Message..." maxlength="2000" autocomplete="off" />
-
-              <div class="composer-tools">
-                <button id="mic-btn" class="icon-btn" type="button" title="Record voice note" aria-label="Record voice note">
-                  <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9">
-                    <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
-                    <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
-                    <line x1="12" y1="19" x2="12" y2="23"/>
-                    <line x1="8" y1="23" x2="16" y2="23"/>
-                  </svg>
-                </button>
-
-                <button id="audio-upload-btn" class="icon-btn" type="button" title="Send audio file" aria-label="Send audio file">
-                  <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9">
-                    <path d="M9 18V5l12-2v13"/>
-                    <circle cx="6" cy="18" r="3"/>
-                    <circle cx="18" cy="16" r="3"/>
-                  </svg>
-                </button>
-
-                <button id="image-upload-btn" class="icon-btn" type="button" title="Send image" aria-label="Send image">
-                  <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9">
-                    <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
-                    <circle cx="8.5" cy="8.5" r="1.5"/>
-                    <polyline points="21 15 16 10 5 21"/>
-                  </svg>
-                </button>
-
-                <button id="heart-quick-btn" class="icon-btn heart-btn" type="button" title="Send heart" aria-label="Send heart">
-                  <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9">
-                    <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/>
-                  </svg>
-                </button>
-
-                <button id="send-btn" class="send-link hidden" type="submit">Send</button>
-              </div>
-
-              <input id="image-file-input" type="file" accept="image/jpeg,image/png,image/gif,image/webp" hidden />
-              <input id="audio-file-input" type="file" accept="audio/webm,audio/ogg,audio/wav,audio/mpeg,audio/mp4,.mp3,.wav,.ogg,.webm,.m4a" hidden />
-            </form>
-          </footer>
         </div>
       </section>
     </div>

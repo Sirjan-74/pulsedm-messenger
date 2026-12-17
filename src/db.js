@@ -38,6 +38,7 @@ function createDatabase(dbPath) {
       user2_id TEXT REFERENCES users(id) ON DELETE CASCADE,
       is_group INTEGER DEFAULT 0,
       title TEXT DEFAULT '',
+      vanish_mode INTEGER DEFAULT 0,
       created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
@@ -73,6 +74,7 @@ function createDatabase(dbPath) {
       reply_to_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
       reactions_json TEXT DEFAULT '{}',
       is_deleted INTEGER DEFAULT 0,
+      is_vanish INTEGER DEFAULT 0,
       read_at INTEGER,
       created_at INTEGER NOT NULL
     );
@@ -87,6 +89,7 @@ function createDatabase(dbPath) {
   `);
 
   migrateConversationsTable(db);
+  migrateVanishColumns(db);
 
   db.exec(`
     PRAGMA foreign_keys = ON;
@@ -117,16 +120,28 @@ function migrateConversationsTable(db) {
       user2_id TEXT REFERENCES users(id) ON DELETE CASCADE,
       is_group INTEGER DEFAULT 0,
       title TEXT DEFAULT '',
+      vanish_mode INTEGER DEFAULT 0,
       created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
-    INSERT INTO conversations_v2 (id, user1_id, user2_id, is_group, title, created_by, created_at, updated_at)
-    SELECT id, user1_id, user2_id, 0, '', user1_id, created_at, updated_at FROM conversations;
+    INSERT INTO conversations_v2 (id, user1_id, user2_id, is_group, title, vanish_mode, created_by, created_at, updated_at)
+    SELECT id, user1_id, user2_id, 0, '', 0, user1_id, created_at, updated_at FROM conversations;
     DROP TABLE conversations;
     ALTER TABLE conversations_v2 RENAME TO conversations;
     COMMIT;
   `);
+}
+
+function migrateVanishColumns(db) {
+  const convCols = db.prepare('PRAGMA table_info(conversations)').all();
+  if (!convCols.some((c) => c.name === 'vanish_mode')) {
+    db.exec('ALTER TABLE conversations ADD COLUMN vanish_mode INTEGER DEFAULT 0;');
+  }
+  const msgCols = db.prepare('PRAGMA table_info(messages)').all();
+  if (!msgCols.some((c) => c.name === 'is_vanish')) {
+    db.exec('ALTER TABLE messages ADD COLUMN is_vanish INTEGER DEFAULT 0;');
+  }
 }
 
 function backfillConversationMembers(db) {
@@ -303,6 +318,7 @@ function formatMessageRow(db, row) {
     replyTo,
     reactions,
     isDeleted: Boolean(row.is_deleted),
+    isVanish: Boolean(row.is_vanish),
     readAt: row.read_at || null,
     createdAt: row.created_at
   };
