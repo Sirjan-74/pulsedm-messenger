@@ -16,6 +16,7 @@ const {
   createGroupConversation,
   getConversationMemberIds,
   isConversationParticipant,
+  getBlockState,
   formatMessageRow
 } = require('./db');
 const {
@@ -146,11 +147,16 @@ function createApp(options = {}) {
       WHERE conversation_id = ? AND sender_id != ? AND read_at IS NULL AND is_deleted = 0
     `).get(conv.id, currentUserId);
 
+    const blockState = !conv.is_group && otherUser
+      ? getBlockState(db, currentUserId, otherUser.id)
+      : { blockedByMe: false, blockedMe: false, anyBlocked: false };
+
     return {
       id: conv.id,
       isGroup: Boolean(conv.is_group),
       title: conv.is_group ? (conv.title || 'Group Chat') : (otherUser?.displayName || 'Chat'),
       vanishMode: Boolean(conv.vanish_mode),
+      blockState,
       avatarColor: conv.is_group ? pickAvatarColor(conv.id) : (otherUser?.avatarColor || pickAvatarColor(conv.id)),
       members,
       otherUser,
@@ -548,6 +554,47 @@ function createApp(options = {}) {
     return res.json({ ok: true });
   });
 
+  // --- BLOCKING ---
+
+  app.get('/api/blocks', requireAuth, (req, res) => {
+    const rows = db.prepare(`
+      SELECT u.*
+      FROM blocked_users b
+      JOIN users u ON u.id = b.blocked_id
+      WHERE b.blocker_id = ?
+      ORDER BY b.created_at DESC
+    `).all(req.user.id);
+    const onlineIds = getOnlineUserIds();
+    return res.json({ blocked: rows.map((u) => toPublicUser(u, onlineIds)) });
+  });
+
+  app.post('/api/users/:id/block', requireAuth, (req, res) => {
+    const targetId = req.params.id;
+    if (!targetId || targetId === req.user.id) {
+      return res.status(400).json({ error: 'Cannot block yourself.' });
+    }
+    const target = db.prepare('SELECT id, is_bot FROM users WHERE id = ?').get(targetId);
+    if (!target) return res.status(404).json({ error: 'User not found.' });
+    if (target.is_bot) return res.status(400).json({ error: 'Built-in assistant cannot be blocked.' });
+
+    db.prepare(`
+      INSERT OR IGNORE INTO blocked_users (blocker_id, blocked_id, created_at)
+      VALUES (?, ?, ?)
+    `).run(req.user.id, targetId, Date.now());
+
+    emitToUser(req.user.id, { type: 'block:updated', userId: targetId });
+    emitToUser(targetId, { type: 'block:updated', userId: req.user.id });
+    return res.json({ ok: true });
+  });
+
+  app.delete('/api/users/:id/block', requireAuth, (req, res) => {
+    const targetId = req.params.id;
+    db.prepare('DELETE FROM blocked_users WHERE blocker_id = ? AND blocked_id = ?').run(req.user.id, targetId);
+    emitToUser(req.user.id, { type: 'block:updated', userId: targetId });
+    emitToUser(targetId, { type: 'block:updated', userId: req.user.id });
+    return res.json({ ok: true });
+  });
+
   // --- USERS & CONVERSATIONS ---
 
   app.get('/api/users', requireAuth, (req, res) => {
@@ -595,6 +642,9 @@ function createApp(options = {}) {
     const target = db.prepare('SELECT * FROM users WHERE id = ?').get(targetUserId);
     if (!target) {
       return res.status(404).json({ error: 'User not found.' });
+    }
+    if (getBlockState(db, req.user.id, target.id).anyBlocked) {
+      return res.status(403).json({ error: 'Cannot message a blocked user.' });
     }
 
     const conv = getOrCreateConversation(db, req.user.id, target.id);
@@ -782,6 +832,12 @@ function createApp(options = {}) {
     if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
     if (!isConversationParticipant(db, conv, req.user.id)) {
       return res.status(403).json({ error: 'Access denied.' });
+    }
+    if (!conv.is_group) {
+      const peerId = conv.user1_id === req.user.id ? conv.user2_id : conv.user1_id;
+      if (getBlockState(db, req.user.id, peerId).anyBlocked) {
+        return res.status(403).json({ error: 'Messaging is disabled because one of you has blocked the other.' });
+      }
     }
 
     const msgType = typeof req.body?.type === 'string' ? req.body.type.trim() : 'text';

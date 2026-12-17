@@ -88,6 +88,9 @@ export const api = {
     request(`/api/conversations/${encodeURIComponent(conversationId)}/vanish/clear`, { method: 'POST' }),
   getSharedMedia: (conversationId) =>
     request(`/api/conversations/${encodeURIComponent(conversationId)}/media`),
+  getBlockedUsers: () => request('/api/blocks'),
+  blockUser: (userId) => request(`/api/users/${encodeURIComponent(userId)}/block`, { method: 'POST' }),
+  unblockUser: (userId) => request(`/api/users/${encodeURIComponent(userId)}/block`, { method: 'DELETE' }),
 
   sendText: (conversationId, body, replyToId = null) =>
     request(`/api/conversations/${encodeURIComponent(conversationId)}/messages`, {

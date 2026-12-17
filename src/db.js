@@ -86,6 +86,13 @@ function createDatabase(dbPath) {
       created_at INTEGER NOT NULL,
       expires_at INTEGER NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS blocked_users (
+      blocker_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      blocked_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (blocker_id, blocked_id)
+    );
   `);
 
   migrateConversationsTable(db);
@@ -254,6 +261,23 @@ function isConversationParticipant(db, conv, userId) {
   return Boolean(row);
 }
 
+function getBlockState(db, userA, userB) {
+  if (!userA || !userB || userA === userB) {
+    return { blockedByMe: false, blockedMe: false, anyBlocked: false };
+  }
+  const byMe = db
+    .prepare('SELECT 1 FROM blocked_users WHERE blocker_id = ? AND blocked_id = ?')
+    .get(userA, userB);
+  const byOther = db
+    .prepare('SELECT 1 FROM blocked_users WHERE blocker_id = ? AND blocked_id = ?')
+    .get(userB, userA);
+  return {
+    blockedByMe: Boolean(byMe),
+    blockedMe: Boolean(byOther),
+    anyBlocked: Boolean(byMe || byOther)
+  };
+}
+
 function formatMessageRow(db, row) {
   if (!row) return null;
   let reactions = {};
@@ -331,5 +355,6 @@ module.exports = {
   createGroupConversation,
   getConversationMemberIds,
   isConversationParticipant,
+  getBlockState,
   formatMessageRow
 };

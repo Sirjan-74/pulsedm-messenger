@@ -271,6 +271,14 @@ function handleWsEvent(ev) {
     loadNotes();
   } else if (ev.type === 'conversation:new') {
     loadConversations();
+  } else if (ev.type === 'block:updated') {
+    loadConversations();
+    if (state.infoDrawerOpen && state.activeConvId) {
+      setTimeout(() => {
+        const active = state.conversations.find((c) => c.id === state.activeConvId);
+        if (active) populateInfoDrawer(active);
+      }, 150);
+    }
   } else if (ev.type === 'conversation:vanish') {
     const conv = state.conversations.find((c) => c.id === ev.conversationId);
     if (conv) conv.vanishMode = Boolean(ev.vanishMode);
@@ -307,7 +315,10 @@ function handleWsEvent(ev) {
     renderConversationList();
     if (state.activeConvId) {
       const active = state.conversations.find((c) => c.id === state.activeConvId);
-      if (active) updateActiveHeader(active);
+      if (active) {
+        updateActiveHeader(active);
+        syncBlockedUI(active);
+      }
     }
   }
 }
@@ -397,7 +408,10 @@ async function loadConversations() {
     renderConversationList();
     if (state.activeConvId) {
       const active = state.conversations.find((c) => c.id === state.activeConvId);
-      if (active) updateActiveHeader(active);
+      if (active) {
+        updateActiveHeader(active);
+        syncBlockedUI(active);
+      }
     }
   } catch (err) {
     if (err.status === 401) exitToAuth();
@@ -518,6 +532,7 @@ async function openConversation(convId) {
     conv.unreadCount = 0;
     updateActiveHeader(conv);
     syncVanishUI(Boolean(conv.vanishMode));
+    syncBlockedUI(conv);
   }
   renderConversationList();
 
@@ -542,6 +557,19 @@ function syncVanishUI(enabled) {
   el('vanish-banner').classList.toggle('hidden', !enabled);
   el('chat-active').classList.toggle('vanish-active', enabled);
   el('message-input').placeholder = enabled ? 'Vanish message (disappears after seen)...' : 'Message...';
+}
+
+function syncBlockedUI(conv) {
+  const b = conv?.blockState;
+  const anyBlocked = Boolean(b?.anyBlocked);
+  el('blocked-banner').classList.toggle('hidden', !anyBlocked);
+  el('composer-form').classList.toggle('hidden', anyBlocked);
+  if (anyBlocked) {
+    el('blocked-banner-text').textContent = b.blockedByMe
+      ? 'You blocked this user. Unblock to send messages.'
+      : 'You cannot message this user right now.';
+    el('unblock-inline-btn').classList.toggle('hidden', !b.blockedByMe);
+  }
 }
 
 function updateActiveHeader(conv) {
@@ -1078,6 +1106,40 @@ function openProfileModal() {
   el('profile-bio').value = state.user.bio || '';
   el('password-form').reset();
   el('profile-modal').classList.remove('hidden');
+  loadBlockedUsersList();
+}
+
+async function loadBlockedUsersList() {
+  const box = el('blocked-users-list');
+  box.innerHTML = '';
+  try {
+    const data = await api.getBlockedUsers();
+    const list = data.blocked || [];
+    if (list.length === 0) {
+      box.innerHTML = '<p class="muted-hint">No blocked users.</p>';
+      return;
+    }
+    for (const u of list) {
+      const row = document.createElement('div');
+      row.className = 'blocked-row';
+      const info = document.createElement('span');
+      info.textContent = `${u.displayName} (@${u.username})`;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn-secondary';
+      btn.textContent = 'Unblock';
+      btn.addEventListener('click', async () => {
+        await api.unblockUser(u.id);
+        await loadBlockedUsersList();
+        await loadConversations();
+        showToast(`Unblocked @${u.username}`);
+      });
+      row.append(info, btn);
+      box.appendChild(row);
+    }
+  } catch {
+    box.innerHTML = '<p class="muted-hint">Unable to load blocked users.</p>';
+  }
 }
 
 function openLightbox(url, caption) {
@@ -1165,6 +1227,17 @@ function populateInfoDrawer(conv) {
     membersSec.classList.add('hidden');
   }
 
+  const blockSec = el('info-block-section');
+  const blockBtn = el('block-toggle-btn');
+  if (!conv.isGroup && conv.otherUser && !conv.otherUser.isBot) {
+    blockSec.classList.remove('hidden');
+    const isBlockedByMe = Boolean(conv.blockState?.blockedByMe);
+    blockBtn.textContent = isBlockedByMe ? `Unblock @${conv.otherUser.username}` : `Block @${conv.otherUser.username}`;
+    blockBtn.className = isBlockedByMe ? 'btn-secondary' : 'btn-danger';
+  } else {
+    blockSec.classList.add('hidden');
+  }
+
   loadSharedMedia(conv.id);
 }
 
@@ -1240,6 +1313,49 @@ function runInChatSearch(query) {
 function init() {
   applyTheme(state.theme);
   updateNotifButtonUI();
+
+  // PWA Service Worker & Install prompt
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  }
+  let deferredInstallPrompt = null;
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+    el('install-app-btn').classList.remove('hidden');
+  });
+  el('install-app-btn').addEventListener('click', async () => {
+    if (!deferredInstallPrompt) return;
+    deferredInstallPrompt.prompt();
+    await deferredInstallPrompt.userChoice.catch(() => {});
+    deferredInstallPrompt = null;
+    el('install-app-btn').classList.add('hidden');
+  });
+
+  // Block / Unblock controls
+  const togglePeerBlock = async () => {
+    const conv = state.conversations.find((c) => c.id === state.activeConvId);
+    if (!conv || conv.isGroup || !conv.otherUser) return;
+    try {
+      if (conv.blockState?.blockedByMe) {
+        await api.unblockUser(conv.otherUser.id);
+        showToast(`Unblocked @${conv.otherUser.username}`);
+      } else {
+        await api.blockUser(conv.otherUser.id);
+        showToast(`Blocked @${conv.otherUser.username}`);
+      }
+      await loadConversations();
+      const updated = state.conversations.find((c) => c.id === state.activeConvId);
+      if (updated) {
+        syncBlockedUI(updated);
+        if (state.infoDrawerOpen) populateInfoDrawer(updated);
+      }
+    } catch (err) {
+      showToast(err.message);
+    }
+  };
+  el('block-toggle-btn').addEventListener('click', togglePeerBlock);
+  el('unblock-inline-btn').addEventListener('click', togglePeerBlock);
 
   // Auth tabs & password toggles
   el('tab-login').addEventListener('click', () => switchAuthTab('login'));

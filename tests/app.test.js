@@ -390,3 +390,67 @@ test('vanish mode disappears seen messages and shared media endpoint works', asy
   assert.equal(mediaRes.res.status, 200);
   assert.ok(mediaRes.data.items.some((m) => m.type === 'audio'));
 });
+
+test('blocking prevents messaging and PWA manifest/service worker load cleanly', async () => {
+  const aliceLogin = await apiReq('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'alice', password: 'Password123!' }
+  });
+  const aliceCookie = aliceLogin.cookie;
+
+  const charlieLogin = await apiReq('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'charlie', password: 'Password123!' }
+  });
+  const charlieCookie = charlieLogin.cookie;
+  const charlieId = charlieLogin.data.user.id;
+
+  // Create DM first
+  const convRes = await apiReq('/api/conversations', {
+    method: 'POST',
+    cookie: aliceCookie,
+    body: { userId: charlieId }
+  });
+  const convId = convRes.data.conversation.id;
+
+  // Alice blocks Charlie
+  const blockRes = await apiReq(`/api/users/${charlieId}/block`, {
+    method: 'POST',
+    cookie: aliceCookie
+  });
+  assert.equal(blockRes.res.status, 200);
+
+  // Blocked list includes Charlie
+  const listBlocks = await apiReq('/api/blocks', { cookie: aliceCookie });
+  assert.equal(listBlocks.res.status, 200);
+  assert.ok(listBlocks.data.blocked.some((u) => u.id === charlieId));
+
+  // Charlie cannot message Alice
+  const blockedSend = await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: charlieCookie,
+    body: { type: 'text', body: 'Should be blocked' }
+  });
+  assert.equal(blockedSend.res.status, 403);
+
+  // Alice unblocks Charlie
+  const unblockRes = await apiReq(`/api/users/${charlieId}/block`, {
+    method: 'DELETE',
+    cookie: aliceCookie
+  });
+  assert.equal(unblockRes.res.status, 200);
+
+  // Messaging works again
+  const allowedSend = await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: charlieCookie,
+    body: { type: 'text', body: 'Unblocked now!' }
+  });
+  assert.equal(allowedSend.res.status, 201);
+
+  // PWA assets accessible
+  const manifestRes = await fetch(`${baseUrl}/manifest.json`);
+  assert.equal(manifestRes.status, 200);
+  const swRes = await fetch(`${baseUrl}/sw.js`);
+  assert.equal(swRes.status, 200);
+});

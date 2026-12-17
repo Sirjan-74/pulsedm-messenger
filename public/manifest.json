@@ -1,0 +1,17 @@
+{
+  "name": "PulseDM — Secure Messenger",
+  "short_name": "PulseDM",
+  "description": "Secure Instagram-style real-time messenger for text, images, and voice notes.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#000000",
+  "theme_color": "#000000",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

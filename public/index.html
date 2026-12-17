@@ -3,7 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#000000" />
   <title>PulseDM — Secure Messenger</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/css/styles.css" />
 </head>
 <body>
@@ -95,6 +98,13 @@
             </span>
           </button>
           <div class="header-actions">
+            <button id="install-app-btn" class="icon-btn hidden" type="button" title="Install PulseDM App" aria-label="Install app">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="7 10 12 15 17 10"/>
+                <line x1="12" y1="15" x2="12" y2="3"/>
+              </svg>
+            </button>
             <button id="notif-toggle-btn" class="icon-btn" type="button" title="Notification Sound &amp; Alerts" aria-label="Toggle notification alerts">
               <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
                 <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/>
@@ -214,6 +224,10 @@
 
               <!-- Composer area -->
               <footer class="composer-wrap">
+                <div id="blocked-banner" class="blocked-banner hidden">
+                  <span id="blocked-banner-text">You blocked this user.</span>
+                  <button id="unblock-inline-btn" class="btn-secondary" type="button">Unblock</button>
+                </div>
                 <!-- Reply banner -->
                 <div id="reply-banner" class="reply-banner hidden">
                   <div class="reply-banner-text">
@@ -337,6 +351,10 @@
                   <div id="shared-photos-grid" class="shared-photos-grid"></div>
                   <div id="shared-audio-list" class="shared-audio-list hidden"></div>
                 </div>
+
+                <div id="info-block-section" class="info-section hidden">
+                  <button id="block-toggle-btn" class="btn-danger" style="width:100%" type="button">Block User</button>
+                </div>
               </div>
             </aside>
           </div>
@@ -438,6 +456,15 @@
               <button id="logout-all-btn" class="btn-danger" type="button">Log Out All Devices</button>
             </div>
           </form>
+
+          <hr class="divider" />
+
+          <div class="modal-form">
+            <h4>Blocked Users</h4>
+            <div id="blocked-users-list" class="info-members-list">
+              <p class="muted-hint">No blocked users.</p>
+            </div>
+          </div>
         </div>
       </div>
     </div>
