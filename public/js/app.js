@@ -13,6 +13,9 @@ const state = {
   archivedCount: 0,
   archivedUnread: 0,
   inboxView: 'main', // 'main' | 'archived'
+  followListTab: 'followers', // 'followers' | 'following'
+  followDrawerUserId: null,
+  followDrawerState: null,
   requests: [],
   inboxTab: 'chats', // 'chats' | 'requests'
   activeConvId: null,
@@ -414,6 +417,16 @@ async function handleWsEvent(ev) {
     if (conv) conv.theme = ev.theme || null;
     if (state.activeConvId === ev.conversationId) applyChatTheme(ev.theme);
     if (state.infoDrawerOpen && state.activeConvId === ev.conversationId) updateThemePicker(conv);
+  } else if (ev.type === 'follow:new') {
+    showToast(`🔔 ${ev.follower?.displayName || 'Someone'} started following you`);
+    if (state.infoDrawerOpen && ev.follower?.id === state.followDrawerUserId) {
+      api.getUserSocial(state.followDrawerUserId)
+        .then((s) => {
+          state.followDrawerState = s;
+          renderFollowDrawerState(s);
+        })
+        .catch(() => {});
+    }
   } else if (ev.type === 'presence') {
     for (const c of state.conversations) {
       if (c.otherUser && c.otherUser.id === ev.userId) {
@@ -1667,6 +1680,135 @@ function openProfileModal() {
   el('profile-modal').classList.remove('hidden');
   loadBlockedUsersList();
   loadSessions();
+  loadProfileSocial();
+}
+
+async function loadProfileSocial() {
+  if (!state.user) return;
+  try {
+    const s = await api.getUserSocial(state.user.id);
+    el('profile-followers-count').textContent = String(s.followersCount);
+    el('profile-following-count').textContent = String(s.followingCount);
+  } catch {
+    // profile counts are non-critical
+  }
+}
+
+// --- FOLLOW LISTS (friend list modal) ---
+
+function openFollowList(tab) {
+  state.followListTab = tab === 'following' ? 'following' : 'followers';
+  el('follow-list-modal').classList.remove('hidden');
+  renderFollowTabs();
+  loadFollowList();
+}
+
+function renderFollowTabs() {
+  const isFollowers = state.followListTab === 'followers';
+  el('follow-tab-followers').classList.toggle('active', isFollowers);
+  el('follow-tab-following').classList.toggle('active', !isFollowers);
+  el('follow-list-title').textContent = isFollowers ? 'Followers' : 'Following';
+}
+
+async function loadFollowList() {
+  if (!state.user) return;
+  const listEl = el('follow-list');
+  listEl.innerHTML = '<p class="muted-hint" style="padding:12px">Loading…</p>';
+  try {
+    const data = state.followListTab === 'followers'
+      ? await api.getFollowers(state.user.id)
+      : await api.getFollowing(state.user.id);
+    listEl.innerHTML = '';
+    if (!data.users.length) {
+      const hint = state.followListTab === 'followers'
+        ? 'No followers yet.'
+        : 'You are not following anyone yet.';
+      listEl.innerHTML = `<p class="muted-hint" style="padding:12px">${hint}</p>`;
+      return;
+    }
+    for (const u of data.users) {
+      const row = document.createElement('div');
+      row.className = 'follow-row';
+
+      const av = document.createElement('div');
+      av.className = 'avatar';
+      renderAvatar(av, u, true);
+
+      const info = document.createElement('div');
+      info.className = 'follow-row-info';
+      const name = document.createElement('span');
+      name.className = 'follow-row-name';
+      name.textContent = u.displayName;
+      const handle = document.createElement('span');
+      handle.className = 'follow-row-handle';
+      handle.textContent = `@${u.username}`;
+      info.append(name, handle);
+
+      const action = document.createElement('button');
+      action.type = 'button';
+      action.className = u.isFollowing ? 'btn-secondary btn-sm' : 'btn-primary btn-sm';
+      action.textContent = u.isFollowing ? 'Following' : 'Follow';
+      action.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        try {
+          const res = u.isFollowing ? await api.unfollowUser(u.id) : await api.followUser(u.id);
+          u.isFollowing = res.following;
+          action.textContent = res.following ? 'Following' : 'Follow';
+          action.classList.toggle('btn-primary', !res.following);
+          action.classList.toggle('btn-secondary', res.following);
+          loadProfileSocial();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+
+      row.append(av, info, action);
+      row.addEventListener('click', () => {
+        el('follow-list-modal').classList.add('hidden');
+        startChatWithUser(u.id);
+      });
+      listEl.appendChild(row);
+    }
+  } catch (err) {
+    listEl.innerHTML = `<p class="muted-hint" style="padding:12px">${err.message}</p>`;
+  }
+}
+
+// Follow state for the person in the open info drawer.
+async function updateFollowSection(conv) {
+  const sec = el('info-follow-section');
+  if (!sec) return;
+  const other = !conv.isGroup && conv.otherUser && !conv.otherUser.isBot ? conv.otherUser : null;
+  if (!other) {
+    sec.classList.add('hidden');
+    state.followDrawerUserId = null;
+    state.followDrawerState = null;
+    return;
+  }
+  state.followDrawerUserId = other.id;
+  sec.classList.remove('hidden');
+  try {
+    const s = await api.getUserSocial(other.id);
+    if (state.followDrawerUserId !== other.id) return; // drawer moved on
+    state.followDrawerState = s;
+    el('follow-badge').classList.toggle('hidden', !s.isFollowedBy);
+    el('follow-counts').textContent = `${s.followersCount} followers · ${s.followingCount} following`;
+    const btn = el('follow-toggle-btn');
+    btn.textContent = s.isFollowing ? 'Following ✓' : 'Follow';
+    btn.classList.toggle('btn-primary', !s.isFollowing);
+    btn.classList.toggle('btn-secondary', s.isFollowing);
+  } catch {
+    // non-critical
+  }
+}
+
+function renderFollowDrawerState(s) {
+  el('follow-badge').classList.toggle('hidden', !s.isFollowedBy);
+  el('follow-counts').textContent = `${s.followersCount} followers · ${s.followingCount} following`;
+  const btn = el('follow-toggle-btn');
+  btn.textContent = s.isFollowing ? 'Following ✓' : 'Follow';
+  btn.classList.toggle('btn-primary', !s.isFollowing);
+  btn.classList.toggle('btn-secondary', s.isFollowing);
 }
 
 function describeUserAgent(ua) {
@@ -1964,6 +2106,7 @@ function populateInfoDrawer(conv) {
   updateMuteButton(conv);
   updatePinArchiveButtons(conv);
   updateThemePicker(conv);
+  updateFollowSection(conv);
 
   const blockSec = el('info-block-section');
   const blockBtn = el('block-toggle-btn');
@@ -2324,6 +2467,41 @@ function init() {
       updateThemePicker(conv);
     } catch (err) {
       showToast(err.message);
+    }
+  });
+
+  // Follow lists (friend list modal)
+  el('profile-followers-btn').addEventListener('click', () => openFollowList('followers'));
+  el('profile-following-btn').addEventListener('click', () => openFollowList('following'));
+  el('close-follow-list-modal').addEventListener('click', () => el('follow-list-modal').classList.add('hidden'));
+  el('follow-tab-followers').addEventListener('click', () => {
+    state.followListTab = 'followers';
+    renderFollowTabs();
+    loadFollowList();
+  });
+  el('follow-tab-following').addEventListener('click', () => {
+    state.followListTab = 'following';
+    renderFollowTabs();
+    loadFollowList();
+  });
+
+  // Follow/unfollow the person in the info drawer
+  el('follow-toggle-btn').addEventListener('click', async () => {
+    const targetId = state.followDrawerUserId;
+    if (!targetId) return;
+    const btn = el('follow-toggle-btn');
+    btn.disabled = true;
+    try {
+      const res = state.followDrawerState?.isFollowing
+        ? await api.unfollowUser(targetId)
+        : await api.followUser(targetId);
+      state.followDrawerState = res;
+      renderFollowDrawerState(res);
+      loadProfileSocial();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
     }
   });
 

@@ -162,6 +162,13 @@ async function createDatabase({ dbPath, databaseUrl } = {}) {
       created_at BIGINT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS follows (
+      follower_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      followee_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at BIGINT NOT NULL,
+      PRIMARY KEY (follower_id, followee_id)
+    );
+
     CREATE TABLE IF NOT EXISTS media_files (
       id TEXT PRIMARY KEY,
       uploader_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -233,6 +240,7 @@ async function createDatabase({ dbPath, databaseUrl } = {}) {
     CREATE UNIQUE INDEX IF NOT EXISTS idx_dm_pair ON conversations(user1_id, user2_id) WHERE is_group = 0;
     CREATE INDEX IF NOT EXISTS idx_conv_members_user ON conversation_members(user_id);
     CREATE INDEX IF NOT EXISTS idx_push_subs_user ON push_subscriptions(user_id);
+    CREATE INDEX IF NOT EXISTS idx_follows_followee ON follows(followee_id);
     CREATE INDEX IF NOT EXISTS idx_notes_expires ON notes(expires_at);
     CREATE INDEX IF NOT EXISTS idx_conversations_request ON conversations(request_state) WHERE request_state != 0;
   `);

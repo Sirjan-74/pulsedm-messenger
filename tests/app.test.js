@@ -1578,3 +1578,144 @@ test('shared chat themes: set, validate, sync to both sides, broadcast', async (
 
   yukiWs.close();
 });
+
+test('follow/unfollow lifecycle with live counts and notifications', async () => {
+  const oliviaSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'olivia', displayName: 'Olivia', email: 'olivia@example.com', password: 'Password123!' }
+  });
+  const oliviaCookie = oliviaSignup.cookie;
+  const oliviaId = oliviaSignup.data.user.id;
+
+  const priyaSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'priya', displayName: 'Priya', email: 'priya@example.com', password: 'Password123!' }
+  });
+  const priyaCookie = priyaSignup.cookie;
+  const priyaId = priyaSignup.data.user.id;
+
+  // Priya listens for the live follow notification
+  const priyaEvents = [];
+  const priyaWs = new WebSocket(wsUrl, { headers: { Cookie: priyaCookie } });
+  await new Promise((r) => priyaWs.on('open', r));
+  priyaWs.on('message', (raw) => priyaEvents.push(JSON.parse(raw.toString('utf8'))));
+  await new Promise((r) => setTimeout(r, 50));
+
+  // Guards: self-follow and unknown users
+  const selfFollow = await apiReq(`/api/users/${oliviaId}/follow`, { method: 'POST', cookie: oliviaCookie });
+  assert.equal(selfFollow.res.status, 400);
+  const ghost = await apiReq('/api/users/00000000-0000-0000-0000-000000000000/follow', {
+    method: 'POST',
+    cookie: oliviaCookie
+  });
+  assert.equal(ghost.res.status, 404);
+
+  // Olivia follows Priya — counts come back on the response itself
+  const follow = await apiReq(`/api/users/${priyaId}/follow`, { method: 'POST', cookie: oliviaCookie });
+  assert.equal(follow.res.status, 200);
+  assert.equal(follow.data.following, true);
+  assert.equal(follow.data.followersCount, 1);
+
+  // Idempotent re-follow does not double-count or re-notify
+  const again = await apiReq(`/api/users/${priyaId}/follow`, { method: 'POST', cookie: oliviaCookie });
+  assert.equal(again.res.status, 200);
+  assert.equal(again.data.followersCount, 1, 'duplicate follow stays single');
+  await new Promise((r) => setTimeout(r, 80));
+  const followEvents = priyaEvents.filter((e) => e.type === 'follow:new');
+  assert.equal(followEvents.length, 1, 'exactly one follow:new notification');
+  assert.equal(followEvents[0].follower.id, oliviaId);
+
+  // Social view from both sides
+  const oliviaView = await apiReq(`/api/users/${priyaId}/social`, { cookie: oliviaCookie });
+  assert.equal(oliviaView.data.isFollowing, true);
+  assert.equal(oliviaView.data.isFollowedBy, false);
+  const priyaView = await apiReq(`/api/users/${oliviaId}/social`, { cookie: priyaCookie });
+  assert.equal(priyaView.data.isFollowing, false);
+  assert.equal(priyaView.data.isFollowedBy, true);
+  assert.equal(priyaView.data.followingCount, 1);
+
+  // Unfollow — including an idempotent second unfollow
+  const unfollow = await apiReq(`/api/users/${priyaId}/follow`, { method: 'DELETE', cookie: oliviaCookie });
+  assert.equal(unfollow.res.status, 200);
+  assert.equal(unfollow.data.following, false);
+  assert.equal(unfollow.data.followersCount, 0);
+  const unfollow2 = await apiReq(`/api/users/${priyaId}/follow`, { method: 'DELETE', cookie: oliviaCookie });
+  assert.equal(unfollow2.res.status, 200);
+  assert.equal(unfollow2.data.followersCount, 0);
+
+  priyaWs.close();
+});
+
+test('follower/following lists are accurate and viewer-aware', async () => {
+  const rachelSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'rachel', displayName: 'Rachel', email: 'rachel@example.com', password: 'Password123!' }
+  });
+  const rachelCookie = rachelSignup.cookie;
+  const rachelId = rachelSignup.data.user.id;
+
+  const sammySignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'sammy', displayName: 'Sammy', email: 'sammy@example.com', password: 'Password123!' }
+  });
+  const sammyId = sammySignup.data.user.id;
+
+  const tinaSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'tina', displayName: 'Tina', email: 'tina@example.com', password: 'Password123!' }
+  });
+  const tinaId = tinaSignup.data.user.id;
+
+  // Rachel → Sammy, Rachel → Tina, Tina → Rachel (mutual with Tina)
+  await apiReq(`/api/users/${sammyId}/follow`, { method: 'POST', cookie: rachelCookie });
+  await apiReq(`/api/users/${tinaId}/follow`, { method: 'POST', cookie: rachelCookie });
+  const tinaCookie = (await apiReq('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'tina', password: 'Password123!' }
+  })).cookie;
+  const tinaFollowsRachel = await apiReq(`/api/users/${rachelId}/follow`, {
+    method: 'POST',
+    cookie: tinaCookie
+  });
+  assert.equal(tinaFollowsRachel.data.following, true);
+
+  // Rachel's following list has both, newest first
+  const rachelFollowing = await apiReq(`/api/users/${rachelId}/following`, { cookie: rachelCookie });
+  assert.equal(rachelFollowing.data.count, 2);
+  const followingNames = rachelFollowing.data.users.map((u) => u.username);
+  assert.deepEqual(followingNames.sort(), ['sammy', 'tina']);
+  assert.ok(rachelFollowing.data.users.every((u) => u.isFollowing === true), 'Rachel follows everyone in her own list');
+
+  // Sammy's follower list: just Rachel — flags are viewer-aware
+  const sammyFollowers = await apiReq(`/api/users/${sammyId}/followers`, { cookie: rachelCookie });
+  assert.equal(sammyFollowers.data.count, 1);
+  assert.equal(sammyFollowers.data.users[0].username, 'rachel');
+  // You never follow yourself, so your own entry reads false for you
+  assert.equal(sammyFollowers.data.users[0].isFollowing, false, 'self entry is never following');
+
+  // Same row seen by Tina (who follows Rachel) reads true
+  const sammyFollowersAsTina = await apiReq(`/api/users/${sammyId}/followers`, { cookie: tinaCookie });
+  assert.equal(sammyFollowersAsTina.data.users[0].isFollowing, true, 'Tina follows Rachel');
+
+  const sammyCookie2 = (await apiReq('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'sammy', password: 'Password123!' }
+  })).cookie;
+  const sammyFollowersAsSammy = await apiReq(`/api/users/${sammyId}/followers`, { cookie: sammyCookie2 });
+  assert.equal(sammyFollowersAsSammy.data.users[0].isFollowing, false, 'Sammy does not follow Rachel');
+
+  // Sammy follows nobody
+  const sammyFollowing = await apiReq(`/api/users/${sammyId}/following`, { cookie: rachelCookie });
+  assert.equal(sammyFollowing.data.count, 0);
+
+  // Rachel's followers: just Tina
+  const rachelFollowers = await apiReq(`/api/users/${rachelId}/followers`, { cookie: rachelCookie });
+  assert.equal(rachelFollowers.data.count, 1);
+  assert.equal(rachelFollowers.data.users[0].username, 'tina');
+
+  // Unknown user lists 404
+  const ghostList = await apiReq('/api/users/00000000-0000-0000-0000-000000000000/followers', {
+    cookie: rachelCookie
+  });
+  assert.equal(ghostList.res.status, 404);
+});
