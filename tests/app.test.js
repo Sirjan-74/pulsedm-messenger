@@ -1000,16 +1000,21 @@ test('delete chat hides it for me until a new message; clear chat unsends everyt
   assert.equal(clear.res.status, 200);
   assert.ok(clear.data.cleared >= 2);
 
+  // Cleared messages are truly gone from the API on both sides
   const lauraAfter = await apiReq(`/api/conversations/${convId}/messages`, { cookie: lauraCookie });
-  assert.ok(lauraAfter.data.messages.length >= 2);
-  assert.ok(lauraAfter.data.messages.every((m) => m.isDeleted === true));
+  assert.equal(lauraAfter.data.messages.length, 0, 'cleared messages no longer served');
   const kevinAfter = await apiReq(`/api/conversations/${convId}/messages`, { cookie: kevinCookie });
-  assert.ok(kevinAfter.data.messages.every((m) => m.isDeleted === true));
+  assert.equal(kevinAfter.data.messages.length, 0, 'peer sees an empty chat too');
 
+  // Inbox preview drops the unsent last message as well
   const lauraInbox3 = await apiReq('/api/conversations', { cookie: lauraCookie });
   const summary = lauraInbox3.data.conversations.find((c) => c.id === convId);
   assert.ok(summary);
-  assert.equal(summary.lastMessage.isDeleted, true);
+  assert.equal(summary.lastMessage, null, 'inbox preview cleared');
+
+  // And a fresh refetch (simulating reopen/refresh) stays empty
+  const reopen = await apiReq(`/api/conversations/${convId}/messages`, { cookie: lauraCookie });
+  assert.equal(reopen.data.messages.length, 0, 'stays cleared after refetch');
 });
 
 test('hard account deletion wipes data, frees the username, and notifies peers', async () => {
