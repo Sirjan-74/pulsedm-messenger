@@ -126,6 +126,71 @@ function inspectMediaBuffer(buffer, expectedKind) {
   return null;
 }
 
+/**
+ * Heuristic: does this buffer decode as UTF-8 text without control characters?
+ * Used to accept .txt/.md/.csv/.json-style attachments while rejecting binaries
+ * (an HTML script posing as a PDF is caught by the %PDF- check below).
+ */
+function looksLikePlainText(buffer) {
+  const sample = buffer.subarray(0, Math.min(buffer.length, 8192));
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(sample);
+  } catch {
+    return false;
+  }
+  // Allow tab/newline/formfeed/carriage return; reject other C0 controls and DEL.
+  // eslint-disable-next-line no-control-regex
+  return !/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(text);
+}
+
+const FILE_SIGNATURES = [
+  { mime: 'application/pdf', ext: '.pdf', check: (b) => b.length >= 5 && b.subarray(0, 5).toString('latin1') === '%PDF-' },
+  { mime: 'text/rtf', ext: '.rtf', check: (b) => b.length >= 5 && b.subarray(0, 5).toString('latin1') === '{\\rtf' },
+  {
+    mime: 'application/zip',
+    ext: '.zip',
+    check: (b) =>
+      b.length >= 4 &&
+      b[0] === 0x50 && b[1] === 0x4b &&
+      (b[2] === 0x03 || b[2] === 0x05 || b[2] === 0x07) &&
+      (b[3] === 0x04 || b[3] === 0x06 || b[3] === 0x08)
+  },
+  { mime: 'text/plain', ext: '.txt', check: (b) => b.length >= 1 && looksLikePlainText(b) }
+];
+
+/**
+ * Validate a generic document/file upload against magic bytes (PDF, RTF, ZIP
+ * covering docx/xlsx/pptx, or plain UTF-8 text). Never trusts filename alone.
+ */
+function inspectFileBuffer(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 1) return null;
+  for (const sig of FILE_SIGNATURES) {
+    if (sig.check(buffer)) {
+      return { mime: sig.mime, ext: sig.ext };
+    }
+  }
+  return null;
+}
+
+/**
+ * Strip path components and control characters from a client-provided
+ * filename; cap length so it is safe for Content-Disposition headers.
+ */
+function sanitizeFileName(raw) {
+  let name = typeof raw === 'string' ? raw : '';
+  name = name.split(/[\\/]/).pop() || '';
+  // eslint-disable-next-line no-control-regex
+  name = name.replace(/[\u0000-\u001F\u007F"]/g, '').trim();
+  if (!name || name === '.' || name === '..') name = 'file';
+  if (name.length > 150) {
+    const dot = name.lastIndexOf('.');
+    const ext = dot > 0 && name.length - dot <= 12 ? name.slice(dot) : '';
+    name = name.slice(0, 150 - ext.length) + ext;
+  }
+  return name;
+}
+
 const AVATAR_GRADIENTS = [
   'linear-gradient(135deg, #f09433, #e6683c, #dc2743, #cc2366, #bc1888)',
   'linear-gradient(135deg, #833ab4, #fd1d1d, #fcb045)',
@@ -156,6 +221,8 @@ module.exports = {
   validateEmail,
   validatePassword,
   inspectMediaBuffer,
+  inspectFileBuffer,
+  sanitizeFileName,
   pickAvatarColor
 };
 

@@ -9,10 +9,12 @@ const state = {
   user: null,
   notes: [],
   conversations: [],
+  requests: [],
+  inboxTab: 'chats', // 'chats' | 'requests'
   activeConvId: null,
   messagesByConv: new Map(),
   replyTo: null,
-  stagedMedia: null, // { type: 'image'|'audio', file, previewUrl }
+  stagedMedia: null, // { type: 'image'|'audio'|'file', file, previewUrl }
   newChatMode: 'dm', // 'dm' | 'group'
   selectedGroupMembers: new Set(),
   ws: null,
@@ -94,7 +96,20 @@ function previewText(msg) {
   if (msg.isDeleted) return 'Message unsent';
   if (msg.type === 'image') return msg.body ? `📷 ${msg.body}` : '📷 Photo';
   if (msg.type === 'audio') return '🎤 Voice message';
+  if (msg.type === 'file') return `📎 ${msg.media?.originalName || msg.body || 'Document'}`;
   return msg.body;
+}
+
+function formatFileSize(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let i = 0;
+  let v = bytes;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i += 1;
+  }
+  return `${i === 0 || v >= 10 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
 }
 
 function applyTheme(theme) {
@@ -152,12 +167,14 @@ function enterApp(user) {
   connectWebSocket();
   loadNotes();
   loadConversations();
+  loadRequests();
 }
 
 function exitToAuth() {
   state.user = null;
   state.notes = [];
   state.conversations = [];
+  state.requests = [];
   state.activeConvId = null;
   state.messagesByConv.clear();
   if (state.ws) {
@@ -210,7 +227,7 @@ function sendTyping(isTyping) {
   state.ws.send(JSON.stringify({ type: 'typing', conversationId: state.activeConvId, isTyping }));
 }
 
-function handleWsEvent(ev) {
+async function handleWsEvent(ev) {
   if (ev.type === 'message:new' && ev.message) {
     const msg = ev.message;
     const list = state.messagesByConv.get(msg.conversationId) || [];
@@ -272,6 +289,24 @@ function handleWsEvent(ev) {
     loadNotes();
   } else if (ev.type === 'conversation:new') {
     loadConversations();
+  } else if (ev.type === 'message:request') {
+    loadRequests();
+    if (state.inboxTab === 'requests') renderRequests();
+  } else if (ev.type === 'request:state') {
+    await loadConversations();
+    await loadRequests();
+    if (state.activeConvId === ev.conversationId) {
+      const conv = findConv(ev.conversationId);
+      if (conv) {
+        conv.requestState = ev.requestState;
+        syncRequestUI(conv);
+        updateActiveHeader(conv);
+      } else if (ev.requestState === 2) {
+        // Our pending request was blocked/declined elsewhere — leave the view.
+        closeActiveToEmpty();
+        showToast('This message request was removed.');
+      }
+    }
   } else if (ev.type === 'block:updated') {
     loadConversations();
     if (state.infoDrawerOpen && state.activeConvId) {
@@ -421,6 +456,219 @@ async function loadConversations() {
   }
 }
 
+function findConv(convId) {
+  return (
+    state.conversations.find((c) => c.id === convId) ||
+    state.requests.find((c) => c.id === convId) ||
+    null
+  );
+}
+
+// Viewing a stranger DM that is still waiting for my Accept / Delete / Block.
+function isPendingRequestView(conv) {
+  return Boolean(conv && !conv.isGroup && conv.requestState !== 0 && !conv.createdByMe);
+}
+
+async function loadRequests() {
+  try {
+    const data = await api.getRequests();
+    state.requests = data.requests || [];
+    renderRequests();
+    updateRequestsBadge();
+  } catch {
+    // ignore
+  }
+}
+
+function updateRequestsBadge() {
+  const badge = el('requests-badge');
+  if (!badge) return;
+  const count = state.requests.length;
+  badge.classList.toggle('hidden', count === 0);
+  badge.textContent = String(count);
+}
+
+function switchInboxTab(tab) {
+  state.inboxTab = tab;
+  const isChats = tab === 'chats';
+  el('inbox-tab-chats').classList.toggle('active', isChats);
+  el('inbox-tab-requests').classList.toggle('active', !isChats);
+  el('inbox-tab-chats').setAttribute('aria-selected', String(isChats));
+  el('inbox-tab-requests').setAttribute('aria-selected', String(!isChats));
+  el('conversation-list').classList.toggle('hidden', !isChats);
+  el('requests-list').classList.toggle('hidden', isChats);
+  if (!isChats) loadRequests();
+}
+
+function closeActiveToEmpty() {
+  state.activeConvId = null;
+  state.replyTo = null;
+  el('chat-active').classList.add('hidden');
+  el('chat-empty').classList.remove('hidden');
+  el('chat-view').classList.remove('mobile-chat-open');
+  el('request-banner').classList.add('hidden');
+  renderConversationList();
+}
+
+function syncRequestUI(conv) {
+  const pendingForMe = isPendingRequestView(conv);
+  el('request-banner').classList.toggle('hidden', !pendingForMe);
+  if (pendingForMe) {
+    const peer = conv.otherUser;
+    el('request-banner-text').textContent = peer
+      ? `${peer.displayName} (@${peer.username}) sent you a message request.`
+      : 'This person isn\'t in your chats yet.';
+  }
+}
+
+function renderRequests() {
+  const listEl = el('requests-list');
+  if (!listEl) return;
+  const query = el('sidebar-search').value.trim().toLowerCase();
+  listEl.innerHTML = '';
+
+  const filtered = state.requests.filter((c) => {
+    if (!query) return true;
+    const disp = getConvDisplay(c);
+    return `${disp.title} ${disp.subtitle}`.toLowerCase().includes(query);
+  });
+
+  if (filtered.length === 0) {
+    const empty = document.createElement('p');
+    empty.className = 'muted-hint';
+    empty.style.padding = '12px';
+    empty.textContent = query
+      ? 'No matching requests.'
+      : 'No message requests. Strangers can\'t DM your main inbox.';
+    listEl.appendChild(empty);
+    return;
+  }
+
+  for (const conv of filtered) {
+    const disp = getConvDisplay(conv);
+    const item = document.createElement('div');
+    item.className = 'request-item';
+    if (conv.id === state.activeConvId) item.classList.add('active');
+
+    const main = document.createElement('button');
+    main.type = 'button';
+    main.className = 'conv-row';
+    if (conv.unreadCount > 0) main.classList.add('unread');
+
+    const av = document.createElement('div');
+    av.className = 'avatar';
+    renderAvatar(av, disp.avatarUser, true);
+
+    const body = document.createElement('div');
+    body.className = 'conv-body';
+    const top = document.createElement('div');
+    top.className = 'conv-top';
+    const name = document.createElement('span');
+    name.className = 'conv-name';
+    name.textContent = disp.title;
+    const time = document.createElement('span');
+    time.className = 'conv-time';
+    time.textContent = relativeTime(conv.lastMessage?.createdAt || conv.updatedAt);
+    top.append(name, time);
+
+    const bottom = document.createElement('div');
+    bottom.className = 'conv-bottom';
+    const preview = document.createElement('span');
+    preview.className = 'conv-preview';
+    let prefix = '';
+    if (conv.lastMessage && conv.lastMessage.senderId !== state.user.id && conv.lastMessage.sender) {
+      prefix = `${conv.lastMessage.sender.displayName.split(' ')[0]}: `;
+    } else if (conv.lastMessage?.senderId === state.user.id) {
+      prefix = 'You: ';
+    }
+    preview.textContent = conv.lastMessage
+      ? `${prefix}${previewText(conv.lastMessage)}`
+      : `@${disp.avatarUser?.username || 'user'} sent you a message`;
+    bottom.appendChild(preview);
+
+    if (conv.unreadCount > 0) {
+      const badge = document.createElement('span');
+      badge.className = 'unread-badge';
+      badge.textContent = String(conv.unreadCount);
+      bottom.appendChild(badge);
+    }
+
+    body.append(top, bottom);
+    main.append(av, body);
+    main.addEventListener('click', () => openConversation(conv.id));
+
+    const actions = document.createElement('div');
+    actions.className = 'request-actions';
+
+    const acceptBtn = document.createElement('button');
+    acceptBtn.type = 'button';
+    acceptBtn.className = 'btn-primary btn-sm';
+    acceptBtn.textContent = 'Accept';
+    acceptBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      acceptRequest(conv.id);
+    });
+
+    const declineBtn = document.createElement('button');
+    declineBtn.type = 'button';
+    declineBtn.className = 'btn-secondary';
+    declineBtn.textContent = 'Delete';
+    declineBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      declineRequest(conv.id);
+    });
+
+    const blockBtn = document.createElement('button');
+    blockBtn.type = 'button';
+    blockBtn.className = 'btn-danger';
+    blockBtn.textContent = 'Block';
+    blockBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      blockRequestSender(conv);
+    });
+
+    actions.append(acceptBtn, declineBtn, blockBtn);
+    item.append(main, actions);
+    listEl.appendChild(item);
+  }
+}
+
+async function acceptRequest(convId) {
+  try {
+    await api.acceptRequest(convId);
+    await Promise.all([loadConversations(), loadRequests()]);
+    showToast('Request accepted — they can now message you.');
+    if (state.activeConvId === convId) await openConversation(convId);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function declineRequest(convId) {
+  try {
+    await api.declineRequest(convId);
+    await loadRequests();
+    if (state.activeConvId === convId) closeActiveToEmpty();
+    else renderConversationList();
+    showToast('Request deleted.');
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function blockRequestSender(conv) {
+  if (!conv?.otherUser) return;
+  try {
+    // The server also hides the pending request when a block is created.
+    await api.blockUser(conv.otherUser.id);
+    await Promise.all([loadRequests(), loadConversations()]);
+    if (state.activeConvId === conv.id) closeActiveToEmpty();
+    showToast(`Blocked @${conv.otherUser.username}`);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
 function getConvDisplay(conv) {
   if (conv.isGroup) {
     return {
@@ -500,6 +748,15 @@ function renderConversationList() {
     preview.textContent = conv.lastMessage ? `${prefix}${previewText(conv.lastMessage)}` : disp.subtitle;
     bottom.appendChild(preview);
 
+    // I sent this DM but the stranger hasn't accepted it yet.
+    if (!conv.isGroup && conv.requestState === 1 && conv.createdByMe) {
+      const tag = document.createElement('span');
+      tag.className = 'req-tag';
+      tag.title = 'Waiting for them to accept your message request';
+      tag.textContent = 'Pending';
+      bottom.appendChild(tag);
+    }
+
     if (conv.unreadCount > 0) {
       const badge = document.createElement('span');
       badge.className = 'unread-badge';
@@ -530,13 +787,25 @@ async function openConversation(convId) {
   el('chat-active').classList.remove('hidden');
   el('chat-view').classList.add('mobile-chat-open');
 
-  const conv = state.conversations.find((c) => c.id === convId);
-  if (conv) {
-    conv.unreadCount = 0;
-    updateActiveHeader(conv);
-    syncVanishUI(Boolean(conv.vanishMode));
-    syncBlockedUI(conv);
+  let conv = findConv(convId);
+  if (!conv) {
+    // Might live in the other inbox (e.g. just moved between Chats/Requests).
+    await Promise.all([loadConversations(), loadRequests()]);
+    conv = findConv(convId);
   }
+  if (!conv) {
+    state.activeConvId = null;
+    el('chat-active').classList.add('hidden');
+    el('chat-empty').classList.remove('hidden');
+    el('chat-view').classList.remove('mobile-chat-open');
+    showToast('Conversation unavailable.');
+    return;
+  }
+  conv.unreadCount = 0;
+  updateActiveHeader(conv);
+  syncVanishUI(Boolean(conv.vanishMode));
+  syncBlockedUI(conv);
+  syncRequestUI(conv);
   renderConversationList();
 
   el('typing-indicator').classList.toggle('hidden', !state.peerTyping.get(convId));
@@ -596,7 +865,8 @@ function updateActiveHeader(conv) {
 
   const peer = conv.otherUser;
   if (!peer) return;
-  const canCall = !peer.isBot && !conv.blockState?.anyBlocked;
+  const pendingForThem = conv.requestState === 1 && conv.createdByMe;
+  const canCall = !peer.isBot && !conv.blockState?.anyBlocked && !pendingForThem;
   el('audio-call-btn').classList.toggle('hidden', !canCall);
   el('video-call-btn').classList.toggle('hidden', !canCall);
   renderAvatar(el('peer-avatar'), peer, true);
@@ -604,6 +874,10 @@ function updateActiveHeader(conv) {
   el('peer-bot-badge').classList.toggle('hidden', !peer.isBot);
   if (peer.isBot) {
     el('peer-status').textContent = `@${peer.username} · Always active`;
+  } else if (isPendingRequestView(conv)) {
+    el('peer-status').textContent = `@${peer.username} · Message request`;
+  } else if (pendingForThem) {
+    el('peer-status').textContent = `@${peer.username} · ⏳ Request sent, awaiting approval`;
   } else if (peer.isOnline) {
     el('peer-status').textContent = `@${peer.username} · Active now`;
   } else {
@@ -688,7 +962,9 @@ function renderMessages() {
         ? '📷 Photo'
         : msg.replyTo.type === 'audio'
           ? '🎤 Voice message'
-          : msg.replyTo.body;
+          : msg.replyTo.type === 'file'
+            ? '📎 File'
+            : msg.replyTo.body;
       quote.textContent = `Replying to ${msg.replyTo.senderDisplayName}: ${qBody}`;
       row.appendChild(quote);
     }
@@ -721,6 +997,35 @@ function renderMessages() {
       }
     } else if (msg.type === 'audio' && msg.media) {
       bubble.appendChild(createVoicePlayerEl(msg.media));
+    } else if (msg.type === 'file' && msg.media) {
+      bubble.classList.add('file-bubble');
+      const card = document.createElement('a');
+      card.className = 'file-card';
+      card.href = msg.media.url;
+      card.setAttribute('download', msg.media.originalName || 'file');
+      card.rel = 'noopener';
+
+      const icon = document.createElement('span');
+      icon.className = 'file-card-icon';
+      icon.textContent = '📄';
+
+      const meta = document.createElement('span');
+      meta.className = 'file-card-meta';
+      const fname = document.createElement('strong');
+      fname.textContent = msg.media.originalName || 'Document';
+      const fsize = document.createElement('small');
+      const ext = (msg.media.mimeType || '').split('/').pop() || '';
+      fsize.textContent = `${formatFileSize(msg.media.sizeBytes)}${ext ? ` · ${ext.toUpperCase()}` : ''} · Download`;
+      meta.append(fname, fsize);
+
+      card.append(icon, meta);
+      bubble.appendChild(card);
+      if (msg.body) {
+        const cap = document.createElement('div');
+        cap.className = 'msg-caption';
+        cap.textContent = msg.body;
+        bubble.appendChild(cap);
+      }
     } else {
       bubble.textContent = msg.body;
     }
@@ -854,6 +1159,10 @@ function clearReply() {
 }
 
 function stageMedia(type, file) {
+  if (type === 'file' && file.size > 15 * 1024 * 1024) {
+    showToast('Files must be 15 MB or smaller.');
+    return;
+  }
   clearStagedMedia();
   const previewUrl = URL.createObjectURL(file);
   state.stagedMedia = { type, file, previewUrl };
@@ -867,6 +1176,10 @@ function stageMedia(type, file) {
     const info = document.createElement('span');
     info.textContent = `Photo ready (${Math.round(file.size / 1024)} KB) — add an optional caption`;
     container.append(img, info);
+  } else if (type === 'file') {
+    const info = document.createElement('span');
+    info.textContent = `📎 File ready: ${file.name} (${formatFileSize(file.size)}) — add an optional caption`;
+    container.appendChild(info);
   } else {
     const info = document.createElement('span');
     info.textContent = `🎵 Audio ready: ${file.name} (${Math.round(file.size / 1024)} KB)`;
@@ -887,6 +1200,7 @@ function clearStagedMedia() {
   el('staged-preview-content').innerHTML = '';
   el('image-file-input').value = '';
   el('audio-file-input').value = '';
+  el('file-file-input').value = '';
   updateComposerButtons();
 }
 
@@ -1115,6 +1429,89 @@ function openProfileModal() {
   el('password-form').reset();
   el('profile-modal').classList.remove('hidden');
   loadBlockedUsersList();
+  loadSessions();
+}
+
+function describeUserAgent(ua) {
+  if (!ua) return 'Unknown device';
+  const browser = /Edg\//.test(ua)
+    ? 'Edge'
+    : /OPR\//.test(ua)
+      ? 'Opera'
+      : /Firefox\//.test(ua)
+        ? 'Firefox'
+        : /Chrome\//.test(ua)
+          ? 'Chrome'
+          : /Safari\//.test(ua)
+            ? 'Safari'
+            : /node|undici|axios|python|curl/i.test(ua)
+              ? 'API client'
+              : 'Browser';
+  const os = /Windows/.test(ua)
+    ? 'Windows'
+    : /Android/.test(ua)
+      ? 'Android'
+      : /iPhone|iPad|iPod/.test(ua)
+        ? 'iOS'
+        : /Mac OS X|Macintosh/.test(ua)
+          ? 'macOS'
+          : /Linux/.test(ua)
+            ? 'Linux'
+            : '';
+  return os ? `${browser} on ${os}` : browser;
+}
+
+async function loadSessions() {
+  const box = el('sessions-list');
+  box.innerHTML = '<p class="muted-hint">Loading sessions…</p>';
+  try {
+    const data = await api.getSessions();
+    const list = data.sessions || [];
+    box.innerHTML = '';
+    if (list.length === 0) {
+      box.innerHTML = '<p class="muted-hint">No active sessions.</p>';
+      return;
+    }
+    for (const s of list) {
+      const row = document.createElement('div');
+      row.className = 'blocked-row session-row';
+
+      const info = document.createElement('div');
+      info.className = 'session-info';
+      const title = document.createElement('strong');
+      title.textContent = describeUserAgent(s.userAgent);
+      const sub = document.createElement('small');
+      sub.textContent = `${s.current ? 'This device · ' : ''}Started ${relativeTime(s.createdAt)} · expires ${relativeTime(s.expiresAt)}`;
+      info.append(title, sub);
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn-secondary';
+      btn.textContent = s.current ? 'Sign out' : 'Revoke';
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        try {
+          const res = await api.revokeSession(s.id);
+          if (res.current) {
+            el('profile-modal').classList.add('hidden');
+            exitToAuth();
+            showToast('Signed out of this device.');
+          } else {
+            await loadSessions();
+            showToast('Session revoked.');
+          }
+        } catch (err) {
+          btn.disabled = false;
+          showToast(err.message);
+        }
+      });
+
+      row.append(info, btn);
+      box.appendChild(row);
+    }
+  } catch {
+    box.innerHTML = '<p class="muted-hint">Unable to load sessions.</p>';
+  }
 }
 
 async function loadBlockedUsersList() {
@@ -1496,6 +1893,22 @@ function init() {
   });
   el('new-chat-btn').addEventListener('click', openNewChatModal);
   el('empty-new-chat-btn').addEventListener('click', openNewChatModal);
+
+  // Inbox tabs (Chats / Message Requests)
+  el('inbox-tab-chats').addEventListener('click', () => switchInboxTab('chats'));
+  el('inbox-tab-requests').addEventListener('click', () => switchInboxTab('requests'));
+
+  // Message request banner actions
+  el('request-accept-btn').addEventListener('click', () => {
+    if (state.activeConvId) acceptRequest(state.activeConvId);
+  });
+  el('request-decline-btn').addEventListener('click', () => {
+    if (state.activeConvId) declineRequest(state.activeConvId);
+  });
+  el('request-block-btn').addEventListener('click', () => {
+    const conv = state.activeConvId ? findConv(state.activeConvId) : null;
+    if (conv) blockRequestSender(conv);
+  });
   el('close-new-chat').addEventListener('click', closeNewChatModal);
   el('mode-dm-btn').addEventListener('click', () => setNewChatMode('dm'));
   el('mode-group-btn').addEventListener('click', () => setNewChatMode('group'));
@@ -1576,6 +1989,7 @@ function init() {
   let searchTimeout = null;
   el('sidebar-search').addEventListener('input', () => {
     renderConversationList();
+    renderRequests();
     const q = el('sidebar-search').value.trim();
     clearTimeout(searchTimeout);
     if (!q) {
@@ -1681,6 +2095,13 @@ function init() {
     if (file) stageMedia('audio', file);
   });
 
+  el('file-upload-btn').addEventListener('click', () => el('file-file-input').click());
+  el('file-file-input').addEventListener('change', (e) => {
+    const file = e.target.files?.[0];
+    if (file) stageMedia('file', file);
+    e.target.value = '';
+  });
+
   // Clipboard image paste
   el('message-input').addEventListener('paste', (e) => {
     const items = e.clipboardData?.items || [];
@@ -1718,7 +2139,7 @@ function init() {
     if (!file) return;
     if (file.type.startsWith('image/')) stageMedia('image', file);
     else if (file.type.startsWith('audio/')) stageMedia('audio', file);
-    else showToast('Please drop an image or audio file.');
+    else stageMedia('file', file);
   });
 
   // Emoji popover

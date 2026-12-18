@@ -485,6 +485,14 @@ test('WebRTC call signaling relays invite/answer/hangup and blocks offline calls
   });
   const convId = convRes.data.conversation.id;
 
+  // The DM is still a pending message request — Bob must accept it first
+  // (calls are blocked until the recipient accepts).
+  const acceptReq = await apiReq(`/api/conversations/${convId}/accept`, {
+    method: 'POST',
+    cookie: bobCookie
+  });
+  assert.equal(acceptReq.res.status, 200);
+
   const aliceEvents = [];
   const aliceWs = new WebSocket(wsUrl, { headers: { Cookie: aliceCookie } });
   await new Promise((r) => aliceWs.on('open', r));
@@ -528,4 +536,371 @@ test('WebRTC call signaling relays invite/answer/hangup and blocks offline calls
 
   aliceWs.close();
   bobWs.close();
+});
+
+test('message requests: stranger DMs land in Requests until accepted', async () => {
+  const danaSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'dana', displayName: 'Dana', email: 'dana@example.com', password: 'Password123!' }
+  });
+  assert.equal(danaSignup.res.status, 201);
+  const danaCookie = danaSignup.cookie;
+
+  const erinSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'erin', displayName: 'Erin', email: 'erin@example.com', password: 'Password123!' }
+  });
+  assert.equal(erinSignup.res.status, 201);
+  const erinCookie = erinSignup.cookie;
+  const erinId = erinSignup.data.user.id;
+
+  // A new DM starts as a pending message request
+  const convRes = await apiReq('/api/conversations', {
+    method: 'POST',
+    cookie: danaCookie,
+    body: { userId: erinId }
+  });
+  assert.equal(convRes.res.status, 201);
+  const convId = convRes.data.conversation.id;
+  assert.equal(convRes.data.conversation.requestState, 1);
+  assert.equal(convRes.data.conversation.createdByMe, true);
+
+  const sendRes = await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: danaCookie,
+    body: { type: 'text', body: 'Hi Erin, first message.' }
+  });
+  assert.equal(sendRes.res.status, 201);
+
+  // Sender sees it in the main inbox; recipient does not
+  const danaInbox = await apiReq('/api/conversations', { cookie: danaCookie });
+  assert.ok(danaInbox.data.conversations.some((c) => c.id === convId));
+  const erinInbox = await apiReq('/api/conversations', { cookie: erinCookie });
+  assert.ok(!erinInbox.data.conversations.some((c) => c.id === convId));
+
+  // ...but it shows up under Requests with a preview
+  const erinRequests = await apiReq('/api/requests', { cookie: erinCookie });
+  assert.equal(erinRequests.res.status, 200);
+  const pending = erinRequests.data.requests.find((c) => c.id === convId);
+  assert.ok(pending);
+  assert.equal(pending.requestState, 1);
+  assert.equal(pending.createdByMe, false);
+  assert.equal(pending.lastMessage.body, 'Hi Erin, first message.');
+
+  // Recipient can preview the conversation
+  const preview = await apiReq(`/api/conversations/${convId}/messages`, { cookie: erinCookie });
+  assert.equal(preview.res.status, 200);
+  assert.equal(preview.data.messages.length, 1);
+
+  // The sender cannot accept their own request
+  const badAccept = await apiReq(`/api/conversations/${convId}/accept`, {
+    method: 'POST',
+    cookie: danaCookie
+  });
+  assert.equal(badAccept.res.status, 400);
+
+  // Replying = implicit accept
+  const reply = await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: erinCookie,
+    body: { type: 'text', body: 'Hi Dana!' }
+  });
+  assert.equal(reply.res.status, 201);
+
+  const erinRequests2 = await apiReq('/api/requests', { cookie: erinCookie });
+  assert.ok(!erinRequests2.data.requests.some((c) => c.id === convId));
+  const erinInbox2 = await apiReq('/api/conversations', { cookie: erinCookie });
+  const accepted = erinInbox2.data.conversations.find((c) => c.id === convId);
+  assert.ok(accepted);
+  assert.equal(accepted.requestState, 0);
+
+  const danaInbox2 = await apiReq('/api/conversations', { cookie: danaCookie });
+  assert.equal(danaInbox2.data.conversations.find((c) => c.id === convId).requestState, 0);
+});
+
+test('message requests: decline hides it until a new message re-requests', async () => {
+  const ginaSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'gina', displayName: 'Gina', email: 'gina@example.com', password: 'Password123!' }
+  });
+  const ginaCookie = ginaSignup.cookie;
+
+  const hankSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'hank', displayName: 'Hank', email: 'hank@example.com', password: 'Password123!' }
+  });
+  const hankCookie = hankSignup.cookie;
+  const hankId = hankSignup.data.user.id;
+
+  const convRes = await apiReq('/api/conversations', {
+    method: 'POST',
+    cookie: ginaCookie,
+    body: { userId: hankId }
+  });
+  const convId = convRes.data.conversation.id;
+  await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: ginaCookie,
+    body: { type: 'text', body: 'Are you there?' }
+  });
+
+  const beforeDecline = await apiReq('/api/requests', { cookie: hankCookie });
+  assert.ok(beforeDecline.data.requests.some((c) => c.id === convId));
+
+  // Recipient deletes the request
+  const decline = await apiReq(`/api/conversations/${convId}/decline`, {
+    method: 'POST',
+    cookie: hankCookie
+  });
+  assert.equal(decline.res.status, 200);
+  assert.equal(decline.data.requestState, 2);
+
+  const hankRequests = await apiReq('/api/requests', { cookie: hankCookie });
+  assert.ok(!hankRequests.data.requests.some((c) => c.id === convId));
+  const hankInbox = await apiReq('/api/conversations', { cookie: hankCookie });
+  assert.ok(!hankInbox.data.conversations.some((c) => c.id === convId));
+
+  // Sender keeps the conversation, marked declined
+  const ginaInbox = await apiReq('/api/conversations', { cookie: ginaCookie });
+  assert.equal(ginaInbox.data.conversations.find((c) => c.id === convId).requestState, 2);
+
+  // Cannot accept a request that was declined
+  const lateAccept = await apiReq(`/api/conversations/${convId}/accept`, {
+    method: 'POST',
+    cookie: hankCookie
+  });
+  assert.equal(lateAccept.res.status, 409);
+
+  // Sender writing again re-requests it
+  const bump = await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: ginaCookie,
+    body: { type: 'text', body: 'bump' }
+  });
+  assert.equal(bump.res.status, 201);
+  const hankRequests2 = await apiReq('/api/requests', { cookie: hankCookie });
+  assert.ok(hankRequests2.data.requests.some((c) => c.id === convId));
+
+  // Explicit accept works now
+  const accept = await apiReq(`/api/conversations/${convId}/accept`, {
+    method: 'POST',
+    cookie: hankCookie
+  });
+  assert.equal(accept.res.status, 200);
+  assert.equal(accept.data.conversation.requestState, 0);
+  const hankInbox2 = await apiReq('/api/conversations', { cookie: hankCookie });
+  assert.ok(hankInbox2.data.conversations.some((c) => c.id === convId && c.requestState === 0));
+});
+
+test('message requests: blocking hides a pending request and stops replies', async () => {
+  const ireneSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'irene', displayName: 'Irene', email: 'irene@example.com', password: 'Password123!' }
+  });
+  const ireneCookie = ireneSignup.cookie;
+  const ireneId = ireneSignup.data.user.id;
+
+  const judySignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'judy', displayName: 'Judy', email: 'judy@example.com', password: 'Password123!' }
+  });
+  const judyCookie = judySignup.cookie;
+  const judyId = judySignup.data.user.id;
+
+  const convRes = await apiReq('/api/conversations', {
+    method: 'POST',
+    cookie: ireneCookie,
+    body: { userId: judyId }
+  });
+  const convId = convRes.data.conversation.id;
+  await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: ireneCookie,
+    body: { type: 'text', body: 'Hey Judy' }
+  });
+
+  const judyRequests = await apiReq('/api/requests', { cookie: judyCookie });
+  assert.ok(judyRequests.data.requests.some((c) => c.id === convId));
+
+  // Blocking from the request hides it immediately
+  const blockRes = await apiReq(`/api/users/${ireneId}/block`, { method: 'POST', cookie: judyCookie });
+  assert.equal(blockRes.res.status, 200);
+
+  const judyRequests2 = await apiReq('/api/requests', { cookie: judyCookie });
+  assert.ok(!judyRequests2.data.requests.some((c) => c.id === convId));
+  const judyInbox = await apiReq('/api/conversations', { cookie: judyCookie });
+  assert.ok(!judyInbox.data.conversations.some((c) => c.id === convId));
+
+  const blocks = await apiReq('/api/blocks', { cookie: judyCookie });
+  assert.ok(blocks.data.blocked.some((u) => u.id === ireneId));
+
+  // Blocked sender cannot continue the conversation
+  const blockedSend = await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: ireneCookie,
+    body: { type: 'text', body: 'let me in' }
+  });
+  assert.equal(blockedSend.res.status, 403);
+
+  // The hidden request cannot be accepted either
+  const accept = await apiReq(`/api/conversations/${convId}/accept`, {
+    method: 'POST',
+    cookie: judyCookie
+  });
+  assert.equal(accept.res.status, 409);
+});
+
+test('active sessions: list devices, revoke one, and sign out current device', async () => {
+  const soloSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'solo', displayName: 'Solo', email: 'solo@example.com', password: 'Password123!' }
+  });
+  assert.equal(soloSignup.res.status, 201);
+  const deviceA = soloSignup.cookie;
+
+  const deviceBLogin = await apiReq('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'solo', password: 'Password123!' }
+  });
+  const deviceB = deviceBLogin.cookie;
+
+  const list = await apiReq('/api/profile/sessions', { cookie: deviceB });
+  assert.equal(list.res.status, 200);
+  assert.equal(list.data.sessions.length, 2);
+  assert.equal(list.data.sessions.filter((s) => s.current).length, 1);
+  const otherSession = list.data.sessions.find((s) => !s.current);
+  assert.ok(otherSession);
+  assert.ok(otherSession.createdAt > 0);
+  assert.ok(otherSession.expiresAt > otherSession.createdAt);
+
+  // Cannot revoke a session that does not exist
+  const notFound = await apiReq('/api/profile/sessions/11111111-1111-4111-8111-111111111111', {
+    method: 'DELETE',
+    cookie: deviceB
+  });
+  assert.equal(notFound.res.status, 404);
+
+  // Revoke device A from device B
+  const revokeA = await apiReq(`/api/profile/sessions/${otherSession.id}`, {
+    method: 'DELETE',
+    cookie: deviceB
+  });
+  assert.equal(revokeA.res.status, 200);
+  assert.equal(revokeA.data.current, false);
+
+  const meA = await apiReq('/api/auth/me', { cookie: deviceA });
+  assert.equal(meA.res.status, 401);
+  const meB = await apiReq('/api/auth/me', { cookie: deviceB });
+  assert.equal(meB.res.status, 200);
+
+  // Revoke the current session: cookie is cleared and access ends
+  const listB = await apiReq('/api/profile/sessions', { cookie: deviceB });
+  assert.equal(listB.data.sessions.length, 1);
+  const revokeCurrent = await apiReq(`/api/profile/sessions/${listB.data.sessions[0].id}`, {
+    method: 'DELETE',
+    cookie: deviceB
+  });
+  assert.equal(revokeCurrent.res.status, 200);
+  assert.equal(revokeCurrent.data.current, true);
+  const meAfter = await apiReq('/api/auth/me', { cookie: deviceB });
+  assert.equal(meAfter.res.status, 401);
+});
+
+test('document attachments: magic-byte validation, original name, forced download', async () => {
+  const aliceLogin = await apiReq('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'alice', password: 'Password123!' }
+  });
+  const aliceCookie = aliceLogin.cookie;
+
+  const bobLogin = await apiReq('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'bob', password: 'Password123!' }
+  });
+  const bobCookie = bobLogin.cookie;
+  const bobId = bobLogin.data.user.id;
+
+  const charlieLogin = await apiReq('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'charlie', password: 'Password123!' }
+  });
+  const charlieCookie = charlieLogin.cookie;
+
+  const convRes = await apiReq('/api/conversations', {
+    method: 'POST',
+    cookie: aliceCookie,
+    body: { userId: bobId }
+  });
+  assert.equal(convRes.res.status, 201);
+  const convId = convRes.data.conversation.id;
+
+  // Valid PDF upload with an original filename
+  const pdfForm = new FormData();
+  pdfForm.append('type', 'file');
+  pdfForm.append('body', 'Quarterly report attached');
+  pdfForm.append(
+    'file',
+    new Blob([Buffer.from('%PDF-1.4\n%stub\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF')], { type: 'application/pdf' }),
+    'Q3 report.pdf'
+  );
+  const pdfRes = await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: aliceCookie,
+    body: pdfForm
+  });
+  assert.equal(pdfRes.res.status, 201);
+  assert.equal(pdfRes.data.message.type, 'file');
+  assert.equal(pdfRes.data.message.media.kind, 'file');
+  assert.equal(pdfRes.data.message.media.originalName, 'Q3 report.pdf');
+  assert.ok(pdfRes.data.message.media.sizeBytes > 0);
+  const fileUrl = pdfRes.data.message.media.url;
+
+  // Bob downloads it as a forced attachment
+  const dl = await apiReq(fileUrl, { cookie: bobCookie });
+  assert.equal(dl.res.status, 200);
+  const cd = dl.res.headers.get('content-disposition') || '';
+  assert.ok(cd.startsWith('attachment;'));
+  assert.ok(cd.includes('Q3 report.pdf'));
+
+  // Charlie (non-participant) cannot fetch it
+  const charlieDl = await apiReq(fileUrl, { cookie: charlieCookie });
+  assert.equal(charlieDl.res.status, 403);
+
+  // Binary bytes disguised as a .pdf are rejected by magic-byte inspection
+  const spoofForm = new FormData();
+  spoofForm.append('type', 'file');
+  spoofForm.append('file', new Blob([makeMinimalPngBuffer()], { type: 'application/pdf' }), 'evil.pdf');
+  const spoofRes = await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: aliceCookie,
+    body: spoofForm
+  });
+  assert.equal(spoofRes.res.status, 400);
+
+  // HTML claimed as application/pdf is re-sniffed to text/plain (never stored
+  // or served as HTML) and delivered as a forced attachment.
+  const htmlForm = new FormData();
+  htmlForm.append('type', 'file');
+  htmlForm.append('file', new Blob(['<script>alert(1)</script>'], { type: 'application/pdf' }), 'page.pdf');
+  const htmlRes = await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: aliceCookie,
+    body: htmlForm
+  });
+  assert.equal(htmlRes.res.status, 201);
+  assert.equal(htmlRes.data.message.media.mimeType, 'text/plain');
+  const htmlDl = await apiReq(htmlRes.data.message.media.url, { cookie: bobCookie });
+  assert.ok((htmlDl.res.headers.get('content-disposition') || '').startsWith('attachment;'));
+
+  // Plain-text document accepted
+  const txtForm = new FormData();
+  txtForm.append('type', 'file');
+  txtForm.append('file', new Blob(['line one\nline two\n'], { type: 'text/plain' }), 'notes.txt');
+  const txtRes = await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: aliceCookie,
+    body: txtForm
+  });
+  assert.equal(txtRes.res.status, 201);
+  assert.equal(txtRes.data.message.media.originalName, 'notes.txt');
 });

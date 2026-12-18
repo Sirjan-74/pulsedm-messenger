@@ -32,11 +32,31 @@ const {
   validateEmail,
   validatePassword,
   inspectMediaBuffer,
+  inspectFileBuffer,
+  sanitizeFileName,
   pickAvatarColor
 } = require('./security');
 const { sendWelcomeFromBot, scheduleBotReply } = require('./bot');
 
 const ALLOWED_REACTIONS = new Set(['❤️', '😂', '😮', '😢', '🙏', '👍', '🔥', '👏']);
+
+// Message request states (DMs only):
+//   0 = normal conversation (main inbox)
+//   1 = pending — a stranger's DM awaiting the recipient's acceptance
+//   2 = declined — hidden from the recipient (a new message re-requests it)
+const REQUEST_NONE = 0;
+const REQUEST_PENDING = 1;
+const REQUEST_DECLINED = 2;
+
+/**
+ * True when `userId` is the non-creator of a DM whose request is still pending
+ * (or declined) — i.e. the person who must Accept / Delete / Block it.
+ */
+function isRequestRecipient(conv, userId) {
+  if (!conv || conv.is_group) return false;
+  if ((conv.request_state || REQUEST_NONE) === REQUEST_NONE) return false;
+  return Boolean(conv.created_by) && conv.created_by !== userId;
+}
 
 function parseCookies(cookieHeader) {
   const result = {};
@@ -170,6 +190,8 @@ async function createApp(options = {}) {
       isGroup: Boolean(conv.is_group),
       title: conv.is_group ? (conv.title || 'Group Chat') : (otherUser?.displayName || 'Chat'),
       vanishMode: Boolean(conv.vanish_mode),
+      requestState: conv.is_group ? REQUEST_NONE : (conv.request_state || REQUEST_NONE),
+      createdByMe: Boolean(conv.created_by) && conv.created_by === currentUserId,
       blockState,
       avatarColor: conv.is_group ? pickAvatarColor(conv.id) : (otherUser?.avatarColor || pickAvatarColor(conv.id)),
       members,
@@ -543,6 +565,47 @@ async function createApp(options = {}) {
     });
   }));
 
+  // --- ACTIVE SESSIONS / DEVICES ---
+
+  app.get('/api/profile/sessions', requireAuth, asyncHandler(async (req, res) => {
+    const rows = await db.all(
+      `SELECT id, user_agent, created_at, expires_at FROM sessions
+       WHERE user_id = ?
+       ORDER BY created_at DESC
+       LIMIT 50`,
+      req.user.id
+    );
+    return res.json({
+      sessions: rows.map((r) => ({
+        id: r.id,
+        userAgent: r.user_agent || '',
+        createdAt: r.created_at,
+        expiresAt: r.expires_at,
+        current: r.id === req.sessionId
+      }))
+    });
+  }));
+
+  app.delete('/api/profile/sessions/:id', requireAuth, asyncHandler(async (req, res) => {
+    const target = await db.get('SELECT id, user_id FROM sessions WHERE id = ?', req.params.id);
+    if (!target || target.user_id !== req.user.id) {
+      return res.status(404).json({ error: 'Session not found.' });
+    }
+    await db.run('DELETE FROM sessions WHERE id = ?', target.id);
+
+    // Close any live WebSocket that authenticated with the revoked session.
+    const sockets = userSockets.get(req.user.id);
+    if (sockets) {
+      for (const ws of sockets) {
+        if (ws.sessionId === target.id) ws.close(4001, 'Session revoked');
+      }
+    }
+
+    const isCurrent = target.id === req.sessionId;
+    if (isCurrent) res.clearCookie(COOKIE_NAME, { path: '/' });
+    return res.json({ ok: true, current: isCurrent });
+  }));
+
   // --- NOTES (24-Hour Instagram Inbox Statuses) ---
 
   app.get('/api/notes', requireAuth, asyncHandler(async (req, res) => {
@@ -646,6 +709,26 @@ async function createApp(options = {}) {
       Date.now()
     );
 
+    // Blocking someone hides any message request pending between the pair.
+    const pendingBetween = await db.all(
+      `SELECT id FROM conversations
+       WHERE is_group = 0 AND request_state = ?
+         AND ((user1_id = ? AND user2_id = ?) OR (user1_id = ? AND user2_id = ?))`,
+      REQUEST_PENDING,
+      req.user.id,
+      targetId,
+      targetId,
+      req.user.id
+    );
+    for (const c of pendingBetween) {
+      await db.run('UPDATE conversations SET request_state = ? WHERE id = ?', REQUEST_DECLINED, c.id);
+      await emitToConversation(c.id, {
+        type: 'request:state',
+        conversationId: c.id,
+        requestState: REQUEST_DECLINED
+      });
+    }
+
     emitToUser(req.user.id, { type: 'block:updated', userId: targetId });
     emitToUser(targetId, { type: 'block:updated', userId: req.user.id });
     return res.json({ ok: true });
@@ -694,10 +777,13 @@ async function createApp(options = {}) {
       `SELECT DISTINCT c.*
        FROM conversations c
        LEFT JOIN conversation_members cm ON cm.conversation_id = c.id
-       WHERE cm.user_id = ? OR c.user1_id = ? OR c.user2_id = ?
+       WHERE (cm.user_id = ? OR c.user1_id = ? OR c.user2_id = ?)
+         AND (c.request_state = ? OR c.created_by = ?)
        ORDER BY c.updated_at DESC`,
       req.user.id,
       req.user.id,
+      req.user.id,
+      REQUEST_NONE,
       req.user.id
     );
 
@@ -706,6 +792,93 @@ async function createApp(options = {}) {
       items.push(await buildConversationSummary(conv, req.user.id, onlineIds));
     }
     return res.json({ conversations: items });
+  }));
+
+  // --- MESSAGE REQUESTS (stranger DMs land here until accepted) ---
+
+  app.get('/api/requests', requireAuth, asyncHandler(async (req, res) => {
+    const rows = await db.all(
+      `SELECT DISTINCT c.*
+       FROM conversations c
+       WHERE c.is_group = 0
+         AND c.request_state = ?
+         AND COALESCE(c.created_by, '') != ?
+         AND (c.user1_id = ? OR c.user2_id = ?)
+         AND EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id)
+       ORDER BY c.updated_at DESC`,
+      REQUEST_PENDING,
+      req.user.id,
+      req.user.id,
+      req.user.id
+    );
+
+    const onlineIds = getOnlineUserIds();
+    const items = [];
+    for (const conv of rows) {
+      items.push(await buildConversationSummary(conv, req.user.id, onlineIds));
+    }
+    return res.json({ requests: items });
+  }));
+
+  async function loadDmForRequestAction(req, res, allowedStates) {
+    const conv = await db.get('SELECT * FROM conversations WHERE id = ?', req.params.id);
+    if (!conv || conv.is_group) {
+      res.status(404).json({ error: 'Conversation not found.' });
+      return null;
+    }
+    if (!(await isConversationParticipant(db, conv, req.user.id))) {
+      res.status(403).json({ error: 'Access denied.' });
+      return null;
+    }
+    if (conv.created_by === req.user.id || !conv.created_by) {
+      res.status(400).json({ error: 'Only the recipient can manage this message request.' });
+      return null;
+    }
+    if (!allowedStates.includes(conv.request_state || REQUEST_NONE)) {
+      res.status(409).json({ error: 'This message request is no longer pending.' });
+      return null;
+    }
+    return conv;
+  }
+
+  app.post('/api/conversations/:id/accept', requireAuth, asyncHandler(async (req, res) => {
+    const conv = await loadDmForRequestAction(req, res, [REQUEST_PENDING]);
+    if (!conv) return;
+
+    const now = Date.now();
+    await db.run('UPDATE conversations SET request_state = ? WHERE id = ?', REQUEST_NONE, conv.id);
+    await db.run('UPDATE conversations SET updated_at = ? WHERE id = ?', now, conv.id);
+
+    await emitToConversation(conv.id, {
+      type: 'request:state',
+      conversationId: conv.id,
+      requestState: REQUEST_NONE
+    });
+
+    const onlineIds = getOnlineUserIds();
+    return res.json({
+      ok: true,
+      conversation: await buildConversationSummary(
+        { ...conv, request_state: REQUEST_NONE, updated_at: now },
+        req.user.id,
+        onlineIds
+      )
+    });
+  }));
+
+  app.post('/api/conversations/:id/decline', requireAuth, asyncHandler(async (req, res) => {
+    const conv = await loadDmForRequestAction(req, res, [REQUEST_PENDING, REQUEST_DECLINED]);
+    if (!conv) return;
+
+    await db.run('UPDATE conversations SET request_state = ? WHERE id = ?', REQUEST_DECLINED, conv.id);
+
+    await emitToConversation(conv.id, {
+      type: 'request:state',
+      conversationId: conv.id,
+      requestState: REQUEST_DECLINED
+    });
+
+    return res.json({ ok: true, requestState: REQUEST_DECLINED });
   }));
 
   app.post('/api/conversations', requireAuth, asyncHandler(async (req, res) => {
@@ -721,7 +894,10 @@ async function createApp(options = {}) {
       return res.status(403).json({ error: 'Cannot message a blocked user.' });
     }
 
-    const conv = await getOrCreateConversation(db, req.user.id, target.id);
+    // New DMs from a (non-bot) stranger start as a pending message request.
+    // The assistant bot is exempt so its welcome chat lands in the inbox.
+    const requestState = target.is_bot ? REQUEST_NONE : REQUEST_PENDING;
+    const conv = await getOrCreateConversation(db, req.user.id, target.id, requestState);
     const onlineIds = getOnlineUserIds();
     return res.status(201).json({
       conversation: await buildConversationSummary(conv, req.user.id, onlineIds)
@@ -932,7 +1108,7 @@ async function createApp(options = {}) {
     }
 
     const msgType = typeof req.body?.type === 'string' ? req.body.type.trim() : 'text';
-    if (!['text', 'image', 'audio'].includes(msgType)) {
+    if (!['text', 'image', 'audio', 'file'].includes(msgType)) {
       return res.status(400).json({ error: 'Invalid message type.' });
     }
 
@@ -965,12 +1141,16 @@ async function createApp(options = {}) {
       if (req.file.size > maxSize) {
         return res.status(400).json({ error: `File exceeds maximum allowed size (${maxSize / (1024 * 1024)} MB).` });
       }
-      const inspected = inspectMediaBuffer(req.file.buffer, msgType);
+      const inspected = msgType === 'file'
+        ? inspectFileBuffer(req.file.buffer)
+        : inspectMediaBuffer(req.file.buffer, msgType);
       if (!inspected) {
         return res.status(400).json({
           error: msgType === 'image'
             ? 'Invalid image binary. Supported: JPG, PNG, GIF, WebP.'
-            : 'Invalid audio binary. Supported: WebM, OGG, WAV, MP3, M4A.'
+            : msgType === 'file'
+              ? 'Unsupported file. Send a PDF, RTF, ZIP (docx/xlsx/pptx), or plain-text document.'
+              : 'Invalid audio binary. Supported: WebM, OGG, WAV, MP3, M4A.'
         });
       }
 
@@ -979,24 +1159,49 @@ async function createApp(options = {}) {
 
       mediaId = crypto.randomUUID();
       const storedName = `${mediaId}${inspected.ext}`;
+      const originalName = msgType === 'file' ? sanitizeFileName(req.file.originalname) : '';
       if (!db.isPostgres) {
         fs.writeFileSync(path.join(uploadDir, storedName), req.file.buffer);
       }
 
       await db.run(
-        `INSERT INTO media_files (id, uploader_id, conversation_id, kind, mime_type, stored_name, size_bytes, duration_ms, data, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO media_files (id, uploader_id, conversation_id, kind, mime_type, stored_name, original_name, size_bytes, duration_ms, data, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         mediaId,
         req.user.id,
         conv.id,
         msgType,
         inspected.mime,
         storedName,
+        originalName,
         req.file.buffer.length,
         durationMs,
         db.isPostgres ? req.file.buffer : null,
         Date.now()
       );
+    }
+
+    // Message request transitions (only reached when sending is allowed):
+    // - the pending recipient replying = implicit Accept
+    // - the sender writing again after a decline = re-request
+    if (!conv.is_group && (conv.request_state || REQUEST_NONE) !== REQUEST_NONE) {
+      if (req.user.id !== conv.created_by) {
+        await db.run('UPDATE conversations SET request_state = ? WHERE id = ?', REQUEST_NONE, conv.id);
+        conv.request_state = REQUEST_NONE;
+        await emitToConversation(conv.id, {
+          type: 'request:state',
+          conversationId: conv.id,
+          requestState: REQUEST_NONE
+        });
+      } else if ((conv.request_state || REQUEST_NONE) === REQUEST_DECLINED) {
+        await db.run('UPDATE conversations SET request_state = ? WHERE id = ?', REQUEST_PENDING, conv.id);
+        conv.request_state = REQUEST_PENDING;
+        await emitToConversation(conv.id, {
+          type: 'request:state',
+          conversationId: conv.id,
+          requestState: REQUEST_PENDING
+        });
+      }
     }
 
     const msgId = crypto.randomUUID();
@@ -1025,6 +1230,15 @@ async function createApp(options = {}) {
 
     if (!conv.is_group) {
       const peerId = conv.user1_id === req.user.id ? conv.user2_id : conv.user1_id;
+      // While the DM is still a pending request, ping the recipient so their
+      // Requests tab badge refreshes (deduped client-side by refetch).
+      if ((conv.request_state || REQUEST_NONE) === REQUEST_PENDING && peerId !== conv.created_by) {
+        emitToUser(peerId, {
+          type: 'message:request',
+          conversationId: conv.id,
+          fromUserId: req.user.id
+        });
+      }
       const peer = await db.get('SELECT id, is_bot FROM users WHERE id = ?', peerId);
       if (peer && peer.is_bot) {
         scheduleBotReply({
@@ -1138,6 +1352,12 @@ async function createApp(options = {}) {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, max-age=3600');
     res.setHeader('Accept-Ranges', 'bytes');
+    if (media.kind === 'file') {
+      // Documents always download as attachments (never render inline).
+      const name = sanitizeFileName(media.original_name) || 'file';
+      const fallback = name.replace(/[^\x20-\x7E]/g, '_').replace(/["\\]/g, '_');
+      res.setHeader('Content-Disposition', `attachment; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(name)}`);
+    }
 
     // Serve directly from PostgreSQL BYTEA buffer when stored in DB
     if (media.data) {
@@ -1220,6 +1440,7 @@ async function createApp(options = {}) {
 
       wss.handleUpgrade(req, socket, head, (ws) => {
         ws.userId = resolved.user.id;
+        ws.sessionId = resolved.sessionId;
         wss.emit('connection', ws, req);
       });
     } catch {
@@ -1258,10 +1479,18 @@ async function createApp(options = {}) {
           return;
         }
 
-        const CALL_SIGNALS = new Set(['call:invite', 'call:answer', 'call:ice', 'call:reject', 'call:hangup']);
+          const CALL_SIGNALS = new Set(['call:invite', 'call:answer', 'call:ice', 'call:reject', 'call:hangup']);
         if (msg && CALL_SIGNALS.has(msg.type) && typeof msg.conversationId === 'string') {
           const conv = await db.get('SELECT * FROM conversations WHERE id = ?', msg.conversationId);
           if (!conv || conv.is_group || !(await isConversationParticipant(db, conv, uid))) return;
+          if ((conv.request_state || REQUEST_NONE) !== REQUEST_NONE) {
+            emitToUser(uid, {
+              type: 'call:unavailable',
+              conversationId: conv.id,
+              reason: 'Message request must be accepted before calling.'
+            });
+            return;
+          }
           const peerId = conv.user1_id === uid ? conv.user2_id : conv.user1_id;
           if (!peerId || (await getBlockState(db, uid, peerId)).anyBlocked) {
             emitToUser(uid, { type: 'call:unavailable', conversationId: conv.id, reason: 'Call unavailable.' });

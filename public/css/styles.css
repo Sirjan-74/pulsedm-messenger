@@ -541,6 +541,68 @@ textarea {
   flex-shrink: 0;
 }
 
+/* --- INBOX TABS (Chats / Message Requests) --- */
+.inbox-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 6px 12px 4px;
+}
+
+.inbox-tab {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 7px 10px;
+  border-radius: 10px;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.inbox-tab:hover {
+  background: var(--hover);
+}
+
+.inbox-tab.active {
+  background: var(--surface-2);
+  border-color: transparent;
+  color: var(--text);
+}
+
+.tab-badge {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 99px;
+  background: var(--ig-accent);
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+/* "Pending" chip on my outgoing message requests */
+.req-tag {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--ig-accent);
+  background: rgba(0, 149, 246, 0.12);
+  border: 1px solid rgba(0, 149, 246, 0.4);
+  border-radius: 99px;
+  padding: 1px 7px;
+  flex-shrink: 0;
+}
+
 /* --- CHAT PANE --- */
 .chat-pane {
   position: relative;
@@ -769,6 +831,64 @@ textarea {
 .msg-caption {
   padding: 7px 10px 4px;
   font-size: 13.5px;
+}
+
+/* Document / file attachments */
+.msg-bubble.file-bubble {
+  padding: 8px;
+}
+
+.file-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 210px;
+  max-width: 320px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  text-decoration: none;
+  color: inherit;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  transition: background 0.12s;
+}
+
+.msg-row.in .file-card {
+  background: rgba(0, 0, 0, 0.14);
+  border-color: var(--border);
+}
+
+.file-card:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.file-card-icon {
+  font-size: 26px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.file-card-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.file-card-meta strong {
+  font-size: 13.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-card-meta small {
+  font-size: 11.5px;
+  opacity: 0.75;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Custom IG-style Voice Note Bubble */
@@ -1762,6 +1882,95 @@ textarea {
   justify-content: space-between;
   gap: 10px;
   padding: 6px 0;
+}
+
+/* --- MESSAGE REQUESTS --- */
+.request-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 18px;
+  background: linear-gradient(90deg, rgba(0, 149, 246, 0.14), rgba(0, 149, 246, 0.05));
+  border-bottom: 1px solid rgba(0, 149, 246, 0.35);
+  font-size: 12.5px;
+  flex-wrap: wrap;
+}
+
+.request-banner-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.request-banner-info strong {
+  font-size: 13px;
+  color: var(--text);
+}
+
+.request-banner-info span {
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.request-banner-actions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.request-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  margin-bottom: 8px;
+}
+
+.request-item.active {
+  background: var(--active-row);
+}
+
+.request-item .conv-row {
+  padding: 6px;
+}
+
+.request-actions {
+  display: flex;
+  gap: 8px;
+  padding: 2px 6px 6px;
+}
+
+.request-actions button {
+  flex: 1;
+  padding: 7px 8px;
+  font-size: 12.5px;
+}
+
+.session-row {
+  align-items: flex-start;
+}
+
+.session-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.session-info strong {
+  font-size: 13.5px;
+}
+
+.session-info small {
+  color: var(--text-muted);
+  font-size: 11.5px;
 }
 
 /* --- WEBRTC CALL OVERLAY --- */
