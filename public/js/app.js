@@ -307,6 +307,36 @@ async function handleWsEvent(ev) {
         showToast('This message request was removed.');
       }
     }
+  } else if (ev.type === 'chat:cleared') {
+    state.messagesByConv.set(ev.conversationId, []);
+    if (state.activeConvId === ev.conversationId) {
+      renderMessages();
+      if (state.infoDrawerOpen) loadSharedMedia(ev.conversationId);
+    }
+    loadConversations();
+  } else if (ev.type === 'conversation:deleted') {
+    // The other side of this DM deleted their account — chat is gone entirely.
+    state.conversations = state.conversations.filter((c) => c.id !== ev.conversationId);
+    state.requests = state.requests.filter((c) => c.id !== ev.conversationId);
+    state.messagesByConv.delete(ev.conversationId);
+    if (state.activeConvId === ev.conversationId) closeActiveToEmpty();
+    renderConversationList();
+    renderRequests();
+    updateRequestsBadge();
+    showToast('This conversation is no longer available.');
+  } else if (ev.type === 'conversation:refresh') {
+    // A group member deleted their account — refresh lists and open messages.
+    await loadConversations();
+    if (state.activeConvId === ev.conversationId) {
+      try {
+        const data = await api.getMessages(ev.conversationId);
+        state.messagesByConv.set(ev.conversationId, data.messages || []);
+        renderMessages();
+        if (state.infoDrawerOpen) loadSharedMedia(ev.conversationId);
+      } catch {
+        closeActiveToEmpty();
+      }
+    }
   } else if (ev.type === 'block:updated') {
     loadConversations();
     if (state.infoDrawerOpen && state.activeConvId) {
@@ -1898,6 +1928,47 @@ function init() {
   el('inbox-tab-chats').addEventListener('click', () => switchInboxTab('chats'));
   el('inbox-tab-requests').addEventListener('click', () => switchInboxTab('requests'));
 
+  // Chat actions: clear all messages / delete chat for me
+  el('clear-chat-btn').addEventListener('click', async () => {
+    const convId = state.activeConvId;
+    if (!convId) return;
+    const ok = confirm(
+      'Clear all messages in this chat for everyone?\n\nEvery message will be unsent — this cannot be undone.'
+    );
+    if (!ok) return;
+    try {
+      await api.clearChat(convId);
+      state.messagesByConv.set(convId, []);
+      if (state.activeConvId === convId) renderMessages();
+      await loadConversations();
+      if (state.infoDrawerOpen && state.activeConvId === convId) loadSharedMedia(convId);
+      showToast('Chat cleared — all messages unsent.');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  el('delete-chat-btn').addEventListener('click', async () => {
+    const convId = state.activeConvId;
+    if (!convId) return;
+    const ok = confirm(
+      'Delete this chat from your inbox?\n\nThe other person keeps their copy — it will reappear if they send you a new message.'
+    );
+    if (!ok) return;
+    try {
+      await api.deleteChat(convId);
+      state.conversations = state.conversations.filter((c) => c.id !== convId);
+      state.requests = state.requests.filter((c) => c.id !== convId);
+      state.messagesByConv.delete(convId);
+      closeActiveToEmpty();
+      renderRequests();
+      updateRequestsBadge();
+      showToast('Chat deleted from your inbox.');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
   // Message request banner actions
   el('request-accept-btn').addEventListener('click', () => {
     if (state.activeConvId) acceptRequest(state.activeConvId);
@@ -2059,6 +2130,33 @@ function init() {
     await api.logoutAll().catch(() => {});
     el('profile-modal').classList.add('hidden');
     exitToAuth();
+  });
+
+  // Hard account deletion (password-confirmed)
+  el('delete-account-btn').addEventListener('click', async () => {
+    const pw = el('delete-account-password').value;
+    if (!pw) {
+      showToast('Enter your password to confirm deletion.');
+      el('delete-account-password').focus();
+      return;
+    }
+    const ok = confirm(
+      'Delete your account FOREVER?\n\nAll your messages, media, notes, blocks and sessions will be permanently deleted. This cannot be undone.'
+    );
+    if (!ok) return;
+    const btn = el('delete-account-btn');
+    btn.disabled = true;
+    try {
+      await api.deleteAccount(pw);
+      el('profile-modal').classList.add('hidden');
+      exitToAuth();
+      showToast('Your account has been permanently deleted.');
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+      el('delete-account-password').value = '';
+    }
   });
 
   // Composer & media

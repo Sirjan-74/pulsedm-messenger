@@ -393,6 +393,14 @@
                   <div id="shared-audio-list" class="shared-audio-list hidden"></div>
                 </div>
 
+                <div id="info-chat-actions" class="info-section">
+                  <h4>Chat Actions</h4>
+                  <div class="chat-action-buttons">
+                    <button id="clear-chat-btn" class="btn-secondary" type="button">Clear all messages</button>
+                    <button id="delete-chat-btn" class="btn-danger" type="button">Delete chat (for me)</button>
+                  </div>
+                </div>
+
                 <div id="info-block-section" class="info-section hidden">
                   <button id="block-toggle-btn" class="btn-danger" style="width:100%" type="button">Block User</button>
                 </div>
@@ -518,6 +526,18 @@
             <div id="blocked-users-list" class="info-members-list">
               <p class="muted-hint">No blocked users.</p>
             </div>
+          </div>
+
+          <hr class="divider" />
+
+          <div class="modal-form delete-account-section">
+            <h4>Delete Account</h4>
+            <p class="muted-hint">Permanently deletes your account, messages, media, notes, blocks and sessions. This cannot be undone.</p>
+            <label class="field">
+              <span>Confirm your password</span>
+              <input id="delete-account-password" type="password" autocomplete="current-password" placeholder="Enter password to confirm" />
+            </label>
+            <button id="delete-account-btn" class="btn-danger btn-block" type="button">Delete My Account Forever</button>
           </div>
         </div>
       </div>

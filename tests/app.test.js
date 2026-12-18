@@ -904,3 +904,180 @@ test('document attachments: magic-byte validation, original name, forced downloa
   assert.equal(txtRes.res.status, 201);
   assert.equal(txtRes.data.message.media.originalName, 'notes.txt');
 });
+
+test('delete chat hides it for me until a new message; clear chat unsends everything', async () => {
+  const lauraSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'laura', displayName: 'Laura', email: 'laura@example.com', password: 'Password123!' }
+  });
+  const lauraCookie = lauraSignup.cookie;
+
+  const kevinSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'kevin', displayName: 'Kevin', email: 'kevin@example.com', password: 'Password123!' }
+  });
+  const kevinCookie = kevinSignup.cookie;
+  const kevinId = kevinSignup.data.user.id;
+
+  const miaSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'mia', displayName: 'Mia', email: 'mia@example.com', password: 'Password123!' }
+  });
+  const miaCookie = miaSignup.cookie;
+
+  // Laura starts the DM and Kevin accepts it (normal two-sided inbox)
+  const convRes = await apiReq('/api/conversations', {
+    method: 'POST',
+    cookie: lauraCookie,
+    body: { userId: kevinId }
+  });
+  const convId = convRes.data.conversation.id;
+  await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: lauraCookie,
+    body: { type: 'text', body: 'hello kevin' }
+  });
+  const accept = await apiReq(`/api/conversations/${convId}/accept`, {
+    method: 'POST',
+    cookie: kevinCookie
+  });
+  assert.equal(accept.res.status, 200);
+
+  // Laura deletes the chat for herself
+  const del = await apiReq(`/api/conversations/${convId}`, { method: 'DELETE', cookie: lauraCookie });
+  assert.equal(del.res.status, 200);
+
+  const lauraInbox = await apiReq('/api/conversations', { cookie: lauraCookie });
+  assert.ok(!lauraInbox.data.conversations.some((c) => c.id === convId));
+  const kevinInbox = await apiReq('/api/conversations', { cookie: kevinCookie });
+  assert.ok(kevinInbox.data.conversations.some((c) => c.id === convId), 'peer keeps their copy');
+
+  // Laura can still fetch messages by id (only hidden from her list)
+  const lauraMsgs = await apiReq(`/api/conversations/${convId}/messages`, { cookie: lauraCookie });
+  assert.equal(lauraMsgs.res.status, 200);
+  assert.equal(lauraMsgs.data.messages.length, 1);
+
+  // A new message from Kevin brings the chat back into Laura's inbox
+  await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: kevinCookie,
+    body: { type: 'text', body: 'u there?' }
+  });
+  const lauraInbox2 = await apiReq('/api/conversations', { cookie: lauraCookie });
+  assert.ok(lauraInbox2.data.conversations.some((c) => c.id === convId), 'reappears on new message');
+
+  // Clear chat is participant-only
+  const outsiderClear = await apiReq(`/api/conversations/${convId}/clear`, {
+    method: 'POST',
+    cookie: miaCookie
+  });
+  assert.equal(outsiderClear.res.status, 403);
+
+  // Kevin clears the chat -> every message unsent for BOTH sides
+  const clear = await apiReq(`/api/conversations/${convId}/clear`, {
+    method: 'POST',
+    cookie: kevinCookie
+  });
+  assert.equal(clear.res.status, 200);
+  assert.ok(clear.data.cleared >= 2);
+
+  const lauraAfter = await apiReq(`/api/conversations/${convId}/messages`, { cookie: lauraCookie });
+  assert.ok(lauraAfter.data.messages.length >= 2);
+  assert.ok(lauraAfter.data.messages.every((m) => m.isDeleted === true));
+  const kevinAfter = await apiReq(`/api/conversations/${convId}/messages`, { cookie: kevinCookie });
+  assert.ok(kevinAfter.data.messages.every((m) => m.isDeleted === true));
+
+  const lauraInbox3 = await apiReq('/api/conversations', { cookie: lauraCookie });
+  const summary = lauraInbox3.data.conversations.find((c) => c.id === convId);
+  assert.ok(summary);
+  assert.equal(summary.lastMessage.isDeleted, true);
+});
+
+test('hard account deletion wipes data, frees the username, and notifies peers', async () => {
+  const frankSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'frank', displayName: 'Frank', email: 'frank@example.com', password: 'Password123!' }
+  });
+  const frankCookie = frankSignup.cookie;
+
+  const frankEvents = [];
+  const frankWs = new WebSocket(wsUrl, { headers: { Cookie: frankCookie } });
+  await new Promise((r) => frankWs.on('open', r));
+  frankWs.on('message', (raw) => frankEvents.push(JSON.parse(raw.toString('utf8'))));
+
+  const doomedSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'doomed', displayName: 'Doomed', email: 'doomed@example.com', password: 'Password123!' }
+  });
+  assert.equal(doomedSignup.res.status, 201);
+  const doomedCookie = doomedSignup.cookie;
+  const doomedId = doomedSignup.data.user.id;
+
+  // Some data to wipe: a note + a DM with Frank
+  await apiReq('/api/notes', {
+    method: 'POST',
+    cookie: doomedCookie,
+    body: { text: 'goodbye' }
+  });
+  const convRes = await apiReq('/api/conversations', {
+    method: 'POST',
+    cookie: doomedCookie,
+    body: { userId: frankSignup.data.user.id }
+  });
+  const convId = convRes.data.conversation.id;
+  await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: doomedCookie,
+    body: { type: 'text', body: 'before I go' }
+  });
+
+  // Wrong password -> rejected, account untouched
+  const badDelete = await apiReq('/api/account', {
+    method: 'DELETE',
+    cookie: doomedCookie,
+    body: { password: 'wrongpassword' }
+  });
+  assert.equal(badDelete.res.status, 401);
+  const stillAlive = await apiReq('/api/auth/me', { cookie: doomedCookie });
+  assert.equal(stillAlive.res.status, 200);
+
+  // Correct password -> hard delete
+  const delRes = await apiReq('/api/account', {
+    method: 'DELETE',
+    cookie: doomedCookie,
+    body: { password: 'Password123!' }
+  });
+  assert.equal(delRes.res.status, 200);
+  assert.equal(delRes.data.ok, true);
+
+  // Session dead, login impossible
+  const meAfter = await apiReq('/api/auth/me', { cookie: doomedCookie });
+  assert.equal(meAfter.res.status, 401);
+  const loginAfter = await apiReq('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'doomed', password: 'Password123!' }
+  });
+  assert.equal(loginAfter.res.status, 401);
+
+  // Username + email are free again
+  const reuse = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'doomed', displayName: 'Doomed Again', email: 'doomed@example.com', password: 'Password123!' }
+  });
+  assert.equal(reuse.res.status, 201);
+
+  // Frank: the DM (still a pending request for him) is gone
+  const frankInbox = await apiReq('/api/conversations', { cookie: frankCookie });
+  assert.ok(!frankInbox.data.conversations.some((c) => c.id === convId));
+  const frankRequests = await apiReq('/api/requests', { cookie: frankCookie });
+  assert.ok(!frankRequests.data.requests.some((c) => c.id === convId));
+
+  // Frank was notified live over WebSocket
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(
+    frankEvents.some((e) => e.type === 'conversation:deleted' && e.conversationId === convId),
+    'peer received conversation:deleted'
+  );
+
+  frankWs.close();
+});
