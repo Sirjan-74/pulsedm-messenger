@@ -325,13 +325,16 @@ async function createApp(options = {}) {
       : { blockedByMe: false, blockedMe: false, anyBlocked: false };
 
     const myMember = await db.get(
-      'SELECT muted FROM conversation_members WHERE conversation_id = ? AND user_id = ?',
+      'SELECT muted, pinned, archived FROM conversation_members WHERE conversation_id = ? AND user_id = ?',
       conv.id,
       currentUserId
     );
 
     return {
       id: conv.id,
+      theme: conv.theme || null,
+      pinnedForMe: Boolean(myMember?.pinned),
+      archivedForMe: Boolean(myMember?.archived),
       mutedForMe: Boolean(myMember?.muted),
       isGroup: Boolean(conv.is_group),
       title: conv.is_group ? (conv.title || 'Group Chat') : (otherUser?.displayName || 'Chat'),
@@ -1051,26 +1054,50 @@ async function createApp(options = {}) {
 
   app.get('/api/conversations', requireAuth, asyncHandler(async (req, res) => {
     const onlineIds = getOnlineUserIds();
-    const convs = await db.all(
-      `SELECT DISTINCT c.*
-       FROM conversations c
+    const wantArchived = req.query.archived === '1';
+
+    // Join is on the member PK → at most one row per conversation, so no
+    // DISTINCT needed (which also keeps ORDER BY expressions legal on PG).
+    let sql = `SELECT c.* FROM conversations c
        LEFT JOIN conversation_members mine ON mine.conversation_id = c.id AND mine.user_id = ?
        WHERE (c.user1_id = ? OR c.user2_id = ? OR mine.user_id IS NOT NULL)
-         AND (c.request_state = ? OR c.created_by = ?)
          AND COALESCE(mine.hidden, 0) = 0
-       ORDER BY c.updated_at DESC`,
-      req.user.id,
-      req.user.id,
-      req.user.id,
-      REQUEST_NONE,
-      req.user.id
-    );
+         AND COALESCE(mine.archived, 0) = ?`;
+    const params = [req.user.id, req.user.id, req.user.id, wantArchived ? 1 : 0];
+    if (!wantArchived) {
+      sql += ` AND (c.request_state = ? OR c.created_by = ?)`;
+      params.push(REQUEST_NONE, req.user.id);
+    }
+    sql += ` ORDER BY COALESCE(mine.pinned, 0) DESC, c.updated_at DESC`;
+
+    const convs = await db.all(sql, ...params);
 
     const items = [];
     for (const conv of convs) {
       items.push(await buildConversationSummary(conv, req.user.id, onlineIds));
     }
-    return res.json({ conversations: items });
+
+    if (wantArchived) {
+      return res.json({ conversations: items });
+    }
+
+    // Entry point for the Archived view lives on the main inbox response.
+    const arc = await db.get(
+      `SELECT COUNT(*) AS count,
+              COALESCE(SUM((SELECT COUNT(*) FROM messages m
+                 WHERE m.conversation_id = cm.conversation_id
+                   AND m.sender_id != ? AND m.read_at IS NULL AND m.is_deleted = 0)), 0) AS unread
+       FROM conversation_members cm
+       JOIN conversations c ON c.id = cm.conversation_id
+       WHERE cm.user_id = ? AND COALESCE(cm.archived, 0) = 1`,
+      req.user.id,
+      req.user.id
+    );
+    return res.json({
+      conversations: items,
+      archivedCount: Number(arc?.count || 0),
+      archivedUnread: Number(arc?.unread || 0)
+    });
   }));
 
   // --- MESSAGE REQUESTS (stranger DMs land here until accepted) ---
@@ -1086,7 +1113,8 @@ async function createApp(options = {}) {
          AND EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id)
          AND EXISTS (
            SELECT 1 FROM conversation_members cm
-           WHERE cm.conversation_id = c.id AND cm.user_id = ? AND COALESCE(cm.hidden, 0) = 0
+           WHERE cm.conversation_id = c.id AND cm.user_id = ?
+             AND COALESCE(cm.hidden, 0) = 0 AND COALESCE(cm.archived, 0) = 0
          )
        ORDER BY c.updated_at DESC`,
       REQUEST_PENDING,
@@ -1452,6 +1480,78 @@ async function createApp(options = {}) {
     }
     emitToUser(req.user.id, { type: 'conversation:muted', conversationId: conv.id, muted });
     return res.json({ ok: true, muted });
+  }));
+
+  // Shared helper: set my own per-conversation flag (pinned/archived).
+  async function setMemberFlag(convId, userId, column, value) {
+    const mine = await db.get(
+      'SELECT user_id FROM conversation_members WHERE conversation_id = ? AND user_id = ?',
+      convId,
+      userId
+    );
+    const v = value ? 1 : 0;
+    if (mine) {
+      await db.run(
+        `UPDATE conversation_members SET ${column} = ? WHERE conversation_id = ? AND user_id = ?`,
+        v,
+        convId,
+        userId
+      );
+    } else {
+      await db.run(
+        `INSERT INTO conversation_members (conversation_id, user_id, role, ${column}, joined_at)
+         VALUES (?, ?, 'member', ?, ?) ON CONFLICT DO NOTHING`,
+        convId,
+        userId,
+        v,
+        Date.now()
+      );
+    }
+  }
+
+  app.post('/api/conversations/:id/pin', requireAuth, asyncHandler(async (req, res) => {
+    const conv = await db.get('SELECT * FROM conversations WHERE id = ?', req.params.id);
+    if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
+    if (!(await isConversationParticipant(db, conv, req.user.id))) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
+    const pinned = Boolean(req.body?.pinned);
+    await setMemberFlag(conv.id, req.user.id, 'pinned', pinned);
+    emitToUser(req.user.id, { type: 'conversation:pinned', conversationId: conv.id, pinned });
+    return res.json({ ok: true, pinned });
+  }));
+
+  app.post('/api/conversations/:id/archive', requireAuth, asyncHandler(async (req, res) => {
+    const conv = await db.get('SELECT * FROM conversations WHERE id = ?', req.params.id);
+    if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
+    if (!(await isConversationParticipant(db, conv, req.user.id))) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
+    const archived = Boolean(req.body?.archived);
+    await setMemberFlag(conv.id, req.user.id, 'archived', archived);
+    emitToUser(req.user.id, { type: 'conversation:archived', conversationId: conv.id, archived });
+    return res.json({ ok: true, archived });
+  }));
+
+  const CHAT_THEMES = ['default', 'ocean', 'sunset', 'galaxy', 'forest', 'rose'];
+  app.post('/api/conversations/:id/theme', requireAuth, asyncHandler(async (req, res) => {
+    const conv = await db.get('SELECT * FROM conversations WHERE id = ?', req.params.id);
+    if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
+    if (!(await isConversationParticipant(db, conv, req.user.id))) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
+    const theme = typeof req.body?.theme === 'string' ? req.body.theme : '';
+    if (!CHAT_THEMES.includes(theme)) {
+      return res.status(400).json({ error: 'Unknown chat theme.' });
+    }
+    const stored = theme === 'default' ? null : theme;
+    await db.run('UPDATE conversations SET theme = ? WHERE id = ?', stored, conv.id);
+    await emitToConversation(conv.id, {
+      type: 'conversation:theme',
+      conversationId: conv.id,
+      theme: stored
+    });
+    return res.json({ ok: true, theme: stored });
   }));
 
   app.get('/api/conversations/:id/media', requireAuth, asyncHandler(async (req, res) => {

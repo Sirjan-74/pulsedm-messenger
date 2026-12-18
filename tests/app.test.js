@@ -1346,3 +1346,235 @@ test('per-chat mute: persists in summaries and silences pushes', async () => {
   await new Promise((r) => setTimeout(r, 120));
   assert.equal(countAttempts(EP), 2, 'push resumes after unmute');
 });
+
+test('pin chats to the top and archive them out of the inbox', async () => {
+  const umaSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'uma', displayName: 'Uma', email: 'uma@example.com', password: 'Password123!' }
+  });
+  const umaCookie = umaSignup.cookie;
+
+  const victorSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'victor', displayName: 'Victor', email: 'victor@example.com', password: 'Password123!' }
+  });
+  const victorCookie = victorSignup.cookie;
+  const victorId = victorSignup.data.user.id;
+
+  const wendySignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'wendy', displayName: 'Wendy', email: 'wendy@example.com', password: 'Password123!' }
+  });
+  const wendyCookie = wendySignup.cookie;
+  const wendyId = wendySignup.data.user.id;
+
+  // Two DMs: conv1 (older) with Victor, conv2 (newer) with Wendy
+  const c1 = await apiReq('/api/conversations', {
+    method: 'POST',
+    cookie: umaCookie,
+    body: { userId: victorId }
+  });
+  const conv1 = c1.data.conversation.id;
+  await apiReq(`/api/conversations/${conv1}/messages`, {
+    method: 'POST',
+    cookie: umaCookie,
+    body: { type: 'text', body: 'hi victor' }
+  });
+  await apiReq(`/api/conversations/${conv1}/accept`, { method: 'POST', cookie: victorCookie });
+
+  const c2 = await apiReq('/api/conversations', {
+    method: 'POST',
+    cookie: umaCookie,
+    body: { userId: wendyId }
+  });
+  const conv2 = c2.data.conversation.id;
+  await apiReq(`/api/conversations/${conv2}/messages`, {
+    method: 'POST',
+    cookie: umaCookie,
+    body: { type: 'text', body: 'hi wendy' }
+  });
+  await apiReq(`/api/conversations/${conv2}/accept`, { method: 'POST', cookie: wendyCookie });
+
+  // Default order: newest activity first (conv2 before conv1)
+  const before = await apiReq('/api/conversations', { cookie: umaCookie });
+  const idsBefore = before.data.conversations.map((c) => c.id);
+  assert.ok(idsBefore.indexOf(conv2) < idsBefore.indexOf(conv1), 'newest first by default');
+  assert.equal(before.data.archivedCount, 0);
+
+  // Uma listens on WS to receive her own pin event
+  const umaEvents = [];
+  const umaWs = new WebSocket(wsUrl, { headers: { Cookie: umaCookie } });
+  await new Promise((r) => umaWs.on('open', r));
+  umaWs.on('message', (raw) => umaEvents.push(JSON.parse(raw.toString('utf8'))));
+  await new Promise((r) => setTimeout(r, 50));
+
+  // Pin the OLDER chat -> jumps to the top for Uma only
+  const pin = await apiReq(`/api/conversations/${conv1}/pin`, {
+    method: 'POST',
+    cookie: umaCookie,
+    body: { pinned: true }
+  });
+  assert.equal(pin.res.status, 200);
+  assert.equal(pin.data.pinned, true);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(
+    umaEvents.some((e) => e.type === 'conversation:pinned' && e.conversationId === conv1 && e.pinned === true),
+    'pin event delivered to self'
+  );
+
+  const afterPin = await apiReq('/api/conversations', { cookie: umaCookie });
+  const idsPinned = afterPin.data.conversations.map((c) => c.id);
+  assert.ok(idsPinned.indexOf(conv1) < idsPinned.indexOf(conv2), 'pinned chat sorts first');
+  assert.equal(afterPin.data.conversations.find((c) => c.id === conv1).pinnedForMe, true);
+  // Victor's copy is untouched — pin is per-user
+  const victorInbox = await apiReq('/api/conversations', { cookie: victorCookie });
+  assert.equal(victorInbox.data.conversations.find((c) => c.id === conv1).pinnedForMe, false);
+
+  // Archive conv1 -> gone from Uma's main inbox, visible under ?archived=1
+  const arc = await apiReq(`/api/conversations/${conv1}/archive`, {
+    method: 'POST',
+    cookie: umaCookie,
+    body: { archived: true }
+  });
+  assert.equal(arc.res.status, 200);
+
+  const afterArc = await apiReq('/api/conversations', { cookie: umaCookie });
+  assert.ok(!afterArc.data.conversations.some((c) => c.id === conv1), 'archived chat leaves main inbox');
+  assert.equal(afterArc.data.archivedCount, 1);
+
+  const archivedList = await apiReq('/api/conversations?archived=1', { cookie: umaCookie });
+  const archivedConv = archivedList.data.conversations.find((c) => c.id === conv1);
+  assert.ok(archivedConv, 'archived chat listed under archived view');
+  assert.equal(archivedConv.archivedForMe, true);
+
+  // Victor still has his copy in the main inbox
+  const victorInbox2 = await apiReq('/api/conversations', { cookie: victorCookie });
+  assert.ok(victorInbox2.data.conversations.some((c) => c.id === conv1), 'peer keeps chat');
+
+  // A new message while archived: stays archived, but counts as archived unread
+  await apiReq(`/api/conversations/${conv1}/messages`, {
+    method: 'POST',
+    cookie: victorCookie,
+    body: { type: 'text', body: 'you there?' }
+  });
+  const afterMsg = await apiReq('/api/conversations', { cookie: umaCookie });
+  assert.ok(!afterMsg.data.conversations.some((c) => c.id === conv1), 'stays archived on new message');
+  assert.equal(afterMsg.data.archivedUnread, 1, 'archived unread badge counts the message');
+
+  // Non-participants cannot pin or archive someone else's chat
+  const outsiderPin = await apiReq(`/api/conversations/${conv1}/pin`, {
+    method: 'POST',
+    cookie: wendyCookie,
+    body: { pinned: true }
+  });
+  assert.equal(outsiderPin.res.status, 403);
+  const outsiderArc = await apiReq(`/api/conversations/${conv1}/archive`, {
+    method: 'POST',
+    cookie: wendyCookie,
+    body: { archived: true }
+  });
+  assert.equal(outsiderArc.res.status, 403);
+
+  // Unarchive -> back in the main inbox, still pinned to the top
+  const unarc = await apiReq(`/api/conversations/${conv1}/archive`, {
+    method: 'POST',
+    cookie: umaCookie,
+    body: { archived: false }
+  });
+  assert.equal(unarc.data.archived, false);
+  const restored = await apiReq('/api/conversations', { cookie: umaCookie });
+  const restoredIds = restored.data.conversations.map((c) => c.id);
+  assert.ok(restoredIds.includes(conv1), 'unarchived chat returns');
+  assert.ok(restoredIds.indexOf(conv1) < restoredIds.indexOf(conv2), 'still pinned first');
+  assert.equal(restored.data.archivedCount, 0);
+
+  umaWs.close();
+});
+
+test('shared chat themes: set, validate, sync to both sides, broadcast', async () => {
+  const xenaSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'xena', displayName: 'Xena', email: 'xena@example.com', password: 'Password123!' }
+  });
+  const xenaCookie = xenaSignup.cookie;
+
+  const yukiSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'yuki', displayName: 'Yuki', email: 'yuki@example.com', password: 'Password123!' }
+  });
+  const yukiCookie = yukiSignup.cookie;
+  const yukiId = yukiSignup.data.user.id;
+
+  const zackSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'zack', displayName: 'Zack', email: 'zack@example.com', password: 'Password123!' }
+  });
+  const zackCookie = zackSignup.cookie;
+
+  const convRes = await apiReq('/api/conversations', {
+    method: 'POST',
+    cookie: xenaCookie,
+    body: { userId: yukiId }
+  });
+  const convId = convRes.data.conversation.id;
+  await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: xenaCookie,
+    body: { type: 'text', body: 'hi yuki' }
+  });
+  await apiReq(`/api/conversations/${convId}/accept`, { method: 'POST', cookie: yukiCookie });
+
+  // Yuki listens for the theme broadcast
+  const yukiEvents = [];
+  const yukiWs = new WebSocket(wsUrl, { headers: { Cookie: yukiCookie } });
+  await new Promise((r) => yukiWs.on('open', r));
+  yukiWs.on('message', (raw) => yukiEvents.push(JSON.parse(raw.toString('utf8'))));
+  await new Promise((r) => setTimeout(r, 50));
+
+  // Unknown themes are rejected
+  const bad = await apiReq(`/api/conversations/${convId}/theme`, {
+    method: 'POST',
+    cookie: xenaCookie,
+    body: { theme: 'chrome' }
+  });
+  assert.equal(bad.res.status, 400);
+
+  // Set ocean -> both sides' summaries carry it, peer gets the WS event
+  const setOcean = await apiReq(`/api/conversations/${convId}/theme`, {
+    method: 'POST',
+    cookie: xenaCookie,
+    body: { theme: 'ocean' }
+  });
+  assert.equal(setOcean.res.status, 200);
+  assert.equal(setOcean.data.theme, 'ocean');
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(
+    yukiEvents.some((e) => e.type === 'conversation:theme' && e.conversationId === convId && e.theme === 'ocean'),
+    'peer receives conversation:theme'
+  );
+
+  const xenaInbox = await apiReq('/api/conversations', { cookie: xenaCookie });
+  assert.equal(xenaInbox.data.conversations.find((c) => c.id === convId).theme, 'ocean');
+  const yukiInbox = await apiReq('/api/conversations', { cookie: yukiCookie });
+  assert.equal(yukiInbox.data.conversations.find((c) => c.id === convId).theme, 'ocean', 'theme is shared');
+
+  // 'default' clears back to null
+  const reset = await apiReq(`/api/conversations/${convId}/theme`, {
+    method: 'POST',
+    cookie: xenaCookie,
+    body: { theme: 'default' }
+  });
+  assert.equal(reset.data.theme, null);
+  const afterReset = await apiReq('/api/conversations', { cookie: xenaCookie });
+  assert.equal(afterReset.data.conversations.find((c) => c.id === convId).theme, null);
+
+  // Non-participants cannot restyle your chat
+  const outsider = await apiReq(`/api/conversations/${convId}/theme`, {
+    method: 'POST',
+    cookie: zackCookie,
+    body: { theme: 'rose' }
+  });
+  assert.equal(outsider.res.status, 403);
+
+  yukiWs.close();
+});

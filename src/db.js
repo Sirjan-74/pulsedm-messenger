@@ -136,7 +136,8 @@ async function createDatabase({ dbPath, databaseUrl } = {}) {
       request_state INTEGER DEFAULT 0,
       created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
       created_at BIGINT NOT NULL,
-      updated_at BIGINT NOT NULL
+      updated_at BIGINT NOT NULL,
+      theme TEXT
     );
 
     CREATE TABLE IF NOT EXISTS conversation_members (
@@ -145,6 +146,8 @@ async function createDatabase({ dbPath, databaseUrl } = {}) {
       role TEXT DEFAULT 'member',
       hidden INTEGER DEFAULT 0,
       muted INTEGER DEFAULT 0,
+      pinned INTEGER DEFAULT 0,
+      archived INTEGER DEFAULT 0,
       joined_at BIGINT NOT NULL,
       PRIMARY KEY (conversation_id, user_id)
     );
@@ -217,6 +220,9 @@ async function createDatabase({ dbPath, databaseUrl } = {}) {
       ALTER TABLE media_files ADD COLUMN IF NOT EXISTS original_name TEXT DEFAULT '';
       ALTER TABLE conversation_members ADD COLUMN IF NOT EXISTS hidden INTEGER DEFAULT 0;
       ALTER TABLE conversation_members ADD COLUMN IF NOT EXISTS muted INTEGER DEFAULT 0;
+      ALTER TABLE conversation_members ADD COLUMN IF NOT EXISTS pinned INTEGER DEFAULT 0;
+      ALTER TABLE conversation_members ADD COLUMN IF NOT EXISTS archived INTEGER DEFAULT 0;
+      ALTER TABLE conversations ADD COLUMN IF NOT EXISTS theme TEXT;
     `);
   }
 
@@ -287,6 +293,15 @@ async function migrateSqliteColumns(db) {
   }
   if (!memberCols.some((c) => c.name === 'muted')) {
     await db.exec('ALTER TABLE conversation_members ADD COLUMN muted INTEGER DEFAULT 0;');
+  }
+  if (!memberCols.some((c) => c.name === 'pinned')) {
+    await db.exec('ALTER TABLE conversation_members ADD COLUMN pinned INTEGER DEFAULT 0;');
+  }
+  if (!memberCols.some((c) => c.name === 'archived')) {
+    await db.exec('ALTER TABLE conversation_members ADD COLUMN archived INTEGER DEFAULT 0;');
+  }
+  if (!convCols.some((c) => c.name === 'theme')) {
+    await db.exec('ALTER TABLE conversations ADD COLUMN theme TEXT;');
   }
 }
 

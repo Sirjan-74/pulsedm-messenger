@@ -9,6 +9,10 @@ const state = {
   user: null,
   notes: [],
   conversations: [],
+  archived: [],
+  archivedCount: 0,
+  archivedUnread: 0,
+  inboxView: 'main', // 'main' | 'archived'
   requests: [],
   inboxTab: 'chats', // 'chats' | 'requests'
   activeConvId: null,
@@ -181,6 +185,10 @@ function exitToAuth() {
   state.user = null;
   state.notes = [];
   state.conversations = [];
+  state.archived = [];
+  state.archivedCount = 0;
+  state.archivedUnread = 0;
+  state.inboxView = 'main';
   state.requests = [];
   state.activeConvId = null;
   state.messagesByConv.clear();
@@ -255,7 +263,7 @@ async function handleWsEvent(ev) {
     if (msg.senderId !== state.user.id && (document.hidden || state.activeConvId !== msg.conversationId)) {
       notifyIncomingMessage(msg, Boolean(ev.requestPending));
     }
-    loadConversations();
+    refreshLists();
   } else if (ev.type === 'message:reaction') {
     const list = state.messagesByConv.get(ev.conversationId);
     if (list) {
@@ -320,7 +328,7 @@ async function handleWsEvent(ev) {
       renderMessages();
       if (state.infoDrawerOpen) loadSharedMedia(ev.conversationId);
     }
-    loadConversations();
+    refreshLists();
   } else if (ev.type === 'conversation:deleted') {
     // The other side of this DM deleted their account — chat is gone entirely.
     state.conversations = state.conversations.filter((c) => c.id !== ev.conversationId);
@@ -393,6 +401,19 @@ async function handleWsEvent(ev) {
     if (conv) conv.mutedForMe = Boolean(ev.muted);
     if (state.infoDrawerOpen && state.activeConvId === ev.conversationId) updateMuteButton(conv);
     renderConversationList();
+  } else if (ev.type === 'conversation:pinned') {
+    const conv = findConv(ev.conversationId);
+    if (conv) conv.pinnedForMe = Boolean(ev.pinned);
+    loadConversations();
+  } else if (ev.type === 'conversation:archived') {
+    const conv = findConv(ev.conversationId);
+    if (conv) conv.archivedForMe = Boolean(ev.archived);
+    refreshLists();
+  } else if (ev.type === 'conversation:theme') {
+    const conv = findConv(ev.conversationId);
+    if (conv) conv.theme = ev.theme || null;
+    if (state.activeConvId === ev.conversationId) applyChatTheme(ev.theme);
+    if (state.infoDrawerOpen && state.activeConvId === ev.conversationId) updateThemePicker(conv);
   } else if (ev.type === 'presence') {
     for (const c of state.conversations) {
       if (c.otherUser && c.otherUser.id === ev.userId) {
@@ -501,6 +522,8 @@ async function loadConversations() {
   try {
     const data = await api.getConversations();
     state.conversations = data.conversations || [];
+    state.archivedCount = data.archivedCount || 0;
+    state.archivedUnread = data.archivedUnread || 0;
     renderConversationList();
     if (state.activeConvId) {
       const active = state.conversations.find((c) => c.id === state.activeConvId);
@@ -517,6 +540,7 @@ async function loadConversations() {
 function findConv(convId) {
   return (
     state.conversations.find((c) => c.id === convId) ||
+    state.archived.find((c) => c.id === convId) ||
     state.requests.find((c) => c.id === convId) ||
     null
   );
@@ -753,12 +777,42 @@ function renderConversationList() {
   const query = el('sidebar-search').value.trim().toLowerCase();
   listEl.innerHTML = '';
 
+  if (state.inboxView === 'archived') {
+    renderArchivedList();
+    return;
+  }
+
   const filtered = state.conversations.filter((c) => {
     if (!query) return true;
     const disp = getConvDisplay(c);
     const searchable = `${disp.title} ${disp.subtitle}`.toLowerCase();
     return searchable.includes(query);
   });
+
+  // Entry point into the Archived view (hidden while searching).
+  if (state.archivedCount > 0 && !query) {
+    const entry = document.createElement('button');
+    entry.type = 'button';
+    entry.className = 'conv-row archived-entry';
+    const icon = document.createElement('span');
+    icon.className = 'archived-icon';
+    icon.textContent = '🗃️';
+    const label = document.createElement('span');
+    label.className = 'archived-label';
+    label.textContent = 'Archived';
+    entry.append(icon, label);
+    if (state.archivedUnread > 0) {
+      const badge = document.createElement('span');
+      badge.className = 'unread-badge archived-unread';
+      badge.textContent = String(state.archivedUnread);
+      entry.appendChild(badge);
+    }
+    entry.addEventListener('click', async () => {
+      state.inboxView = 'archived';
+      await loadArchived();
+    });
+    listEl.appendChild(entry);
+  }
 
   if (filtered.length === 0) {
     const empty = document.createElement('p');
@@ -824,6 +878,111 @@ function renderConversationList() {
       bottom.appendChild(muteTag);
     }
 
+    // Pinned indicator
+    if (conv.pinnedForMe) {
+      const pinTag = document.createElement('span');
+      pinTag.className = 'pin-tag';
+      pinTag.title = 'Pinned to top';
+      pinTag.textContent = '📌';
+      bottom.appendChild(pinTag);
+    }
+
+    if (conv.unreadCount > 0) {
+      const badge = document.createElement('span');
+      badge.className = 'unread-badge';
+      badge.textContent = String(conv.unreadCount);
+      bottom.appendChild(badge);
+    }
+
+    body.append(top, bottom);
+    btn.append(av, body);
+    btn.addEventListener('click', () => openConversation(conv.id));
+    listEl.appendChild(btn);
+  }
+}
+
+async function loadArchived() {
+  try {
+    const data = await api.getArchived();
+    state.archived = data.conversations || [];
+    renderConversationList();
+  } catch (err) {
+    if (err.status === 401) exitToAuth();
+  }
+}
+
+// Refresh whichever inbox lists are currently on screen.
+function refreshLists() {
+  loadConversations();
+  if (state.inboxView === 'archived') loadArchived();
+}
+
+function renderArchivedList() {
+  const listEl = el('conversation-list');
+  listEl.innerHTML = '';
+
+  const back = document.createElement('button');
+  back.type = 'button';
+  back.className = 'conv-row archived-back';
+  const backIcon = document.createElement('span');
+  backIcon.className = 'archived-icon';
+  backIcon.textContent = '←';
+  const backLabel = document.createElement('span');
+  backLabel.className = 'archived-label';
+  backLabel.textContent = 'Back to chats';
+  back.append(backIcon, backLabel);
+  back.addEventListener('click', () => {
+    state.inboxView = 'main';
+    renderConversationList();
+  });
+  listEl.appendChild(back);
+
+  if (state.archived.length === 0) {
+    const empty = document.createElement('p');
+    empty.className = 'muted-hint';
+    empty.style.padding = '12px';
+    empty.textContent = 'No archived chats.';
+    listEl.appendChild(empty);
+    return;
+  }
+
+  for (const conv of state.archived) {
+    const disp = getConvDisplay(conv);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'conv-row';
+    if (conv.id === state.activeConvId) btn.classList.add('active');
+    if (conv.unreadCount > 0) btn.classList.add('unread');
+
+    const av = document.createElement('div');
+    av.className = 'avatar';
+    renderAvatar(av, disp.avatarUser, true);
+
+    const body = document.createElement('div');
+    body.className = 'conv-body';
+
+    const top = document.createElement('div');
+    top.className = 'conv-top';
+    const name = document.createElement('span');
+    name.className = 'conv-name';
+    name.textContent = conv.isGroup ? `👥 ${disp.title}` : disp.title;
+    const time = document.createElement('span');
+    time.className = 'conv-time';
+    time.textContent = relativeTime(conv.lastMessage?.createdAt || conv.updatedAt);
+    top.append(name, time);
+
+    const bottom = document.createElement('div');
+    bottom.className = 'conv-bottom';
+    const preview = document.createElement('span');
+    preview.className = 'conv-preview';
+    let prefix = '';
+    if (conv.lastMessage) {
+      if (conv.lastMessage.senderId === state.user.id) prefix = 'You: ';
+      else if (conv.isGroup && conv.lastMessage.sender) prefix = `${conv.lastMessage.sender.displayName.split(' ')[0]}: `;
+    }
+    preview.textContent = conv.lastMessage ? `${prefix}${previewText(conv.lastMessage)}` : disp.subtitle;
+    bottom.appendChild(preview);
+
     if (conv.unreadCount > 0) {
       const badge = document.createElement('span');
       badge.className = 'unread-badge';
@@ -868,6 +1027,17 @@ async function openConversation(convId) {
     showToast('Conversation unavailable.');
     return;
   }
+  // Opening an archived chat brings it back to the inbox.
+  if (conv.archivedForMe) {
+    conv.archivedForMe = false;
+    api.setArchive(convId, false).catch(() => {});
+    state.archived = state.archived.filter((c) => c.id !== convId);
+    if (!state.conversations.some((c) => c.id === convId)) {
+      state.conversations.unshift(conv);
+    }
+    loadConversations().catch(() => {});
+  }
+  applyChatTheme(conv.theme);
   conv.unreadCount = 0;
   updateActiveHeader(conv);
   syncVanishUI(Boolean(conv.vanishMode));
@@ -1681,6 +1851,27 @@ function updateMuteButton(conv) {
   btn.textContent = muted ? '🔔 Unmute notifications' : '🔕 Mute notifications';
 }
 
+function updatePinArchiveButtons(conv) {
+  const pinBtn = el('pin-chat-btn');
+  const arcBtn = el('archive-chat-btn');
+  if (pinBtn) pinBtn.textContent = conv?.pinnedForMe ? '📍 Unpin chat' : '📌 Pin chat';
+  if (arcBtn) arcBtn.textContent = conv?.archivedForMe ? '📤 Unarchive chat' : '🗃️ Archive chat';
+}
+
+function updateThemePicker(conv) {
+  const current = conv?.theme || 'default';
+  document.querySelectorAll('#theme-picker .theme-swatch').forEach((b) => {
+    b.classList.toggle('active', b.dataset.theme === current);
+  });
+}
+
+// Per-conversation background theme (shared by everyone in the chat).
+function applyChatTheme(theme) {
+  const view = el('chat-view');
+  if (!view) return;
+  view.setAttribute('data-chat-theme', theme || 'default');
+}
+
 // --- WEB PUSH SUBSCRIPTIONS ---
 
 function urlBase64ToUint8Array(base64String) {
@@ -1771,6 +1962,8 @@ function populateInfoDrawer(conv) {
   }
 
   updateMuteButton(conv);
+  updatePinArchiveButtons(conv);
+  updateThemePicker(conv);
 
   const blockSec = el('info-block-section');
   const blockBtn = el('block-toggle-btn');
@@ -2075,6 +2268,64 @@ function init() {
   // Inbox tabs (Chats / Message Requests)
   el('inbox-tab-chats').addEventListener('click', () => switchInboxTab('chats'));
   el('inbox-tab-requests').addEventListener('click', () => switchInboxTab('requests'));
+
+  // Pin chat to top
+  el('pin-chat-btn').addEventListener('click', async () => {
+    const conv = findConv(state.activeConvId);
+    if (!conv) return;
+    const next = !conv.pinnedForMe;
+    try {
+      await api.setPin(conv.id, next);
+      conv.pinnedForMe = next;
+      updatePinArchiveButtons(conv);
+      await loadConversations();
+      showToast(next ? 'Chat pinned to top.' : 'Chat unpinned.');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  // Archive chat (moves it out of the inbox; opening it brings it back)
+  el('archive-chat-btn').addEventListener('click', async () => {
+    const conv = findConv(state.activeConvId);
+    if (!conv) return;
+    const next = !conv.archivedForMe;
+    try {
+      await api.setArchive(conv.id, next);
+      conv.archivedForMe = next;
+      if (next) {
+        state.conversations = state.conversations.filter((c) => c.id !== conv.id);
+        state.archived = state.archived.filter((c) => c.id !== conv.id);
+        closeActiveToEmpty();
+        showToast('Chat archived — find it under “Archived”.');
+      } else {
+        state.archived = state.archived.filter((c) => c.id !== conv.id);
+        showToast('Chat unarchived.');
+      }
+      await loadConversations();
+      if (state.inboxView === 'archived') await loadArchived();
+      updatePinArchiveButtons(next ? null : conv);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  // Chat theme swatches (shared background for the conversation)
+  el('theme-picker').addEventListener('click', async (e) => {
+    const btn = e.target.closest('.theme-swatch');
+    if (!btn) return;
+    const conv = findConv(state.activeConvId);
+    if (!conv) return;
+    const theme = btn.dataset.theme;
+    try {
+      const res = await api.setChatTheme(conv.id, theme);
+      conv.theme = res.theme ?? null;
+      applyChatTheme(conv.theme);
+      updateThemePicker(conv);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
 
   // Per-chat mute toggle
   el('mute-chat-btn').addEventListener('click', async () => {
