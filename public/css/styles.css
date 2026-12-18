@@ -2061,6 +2061,96 @@ textarea {
   opacity: 0.85;
 }
 
+/* Pinned indicator in the conversation list */
+.pin-tag {
+  font-size: 12px;
+  flex-shrink: 0;
+  opacity: 0.9;
+}
+
+/* Archived view rows */
+.archived-entry,
+.archived-back {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.archived-icon {
+  width: 40px;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 18px;
+  background: var(--surface-2);
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.archived-label {
+  flex: 1;
+  text-align: left;
+  font-size: 14px;
+}
+
+.archived-unread {
+  margin-left: auto;
+}
+
+/* Chat theme picker (info drawer) */
+.theme-picker {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.theme-swatch {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 2px solid var(--border);
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.12s ease, border-color 0.12s ease;
+}
+
+.theme-swatch:hover {
+  transform: scale(1.08);
+}
+
+.theme-swatch.active {
+  border-color: var(--ig-accent);
+  box-shadow: 0 0 0 2px rgba(0, 149, 246, 0.35);
+}
+
+.theme-swatch[data-theme="default"] { background: linear-gradient(135deg, #101010, #2a2a35); }
+.theme-swatch[data-theme="ocean"] { background: linear-gradient(135deg, #0b1e3a, #0d5f74); }
+.theme-swatch[data-theme="sunset"] { background: linear-gradient(135deg, #2b1035, #c05a3a); }
+.theme-swatch[data-theme="galaxy"] { background: linear-gradient(135deg, #14092b, #5b2a86); }
+.theme-swatch[data-theme="forest"] { background: linear-gradient(135deg, #0c1f16, #1f7a4d); }
+.theme-swatch[data-theme="rose"] { background: linear-gradient(135deg, #2a0f1a, #a6335c); }
+
+/* Per-conversation background themes (messages area only) */
+#chat-view[data-chat-theme="ocean"] .messages-scroll {
+  background-image: linear-gradient(165deg, #071a33 0%, #0b2f52 45%, #0e5a6e 100%);
+}
+
+#chat-view[data-chat-theme="sunset"] .messages-scroll {
+  background-image: linear-gradient(165deg, #241033 0%, #5c1f4a 55%, #a44a30 100%);
+}
+
+#chat-view[data-chat-theme="galaxy"] .messages-scroll {
+  background-image: linear-gradient(165deg, #100722 0%, #2a1452 55%, #4a1f74 100%);
+}
+
+#chat-view[data-chat-theme="forest"] .messages-scroll {
+  background-image: linear-gradient(165deg, #071a12 0%, #103a26 55%, #1a5c3a 100%);
+}
+
+#chat-view[data-chat-theme="rose"] .messages-scroll {
+  background-image: linear-gradient(165deg, #230d18 0%, #551730 55%, #8a2749 100%);
+}
+
 /* Delete account (profile modal) */
 .delete-account-section {
   border: 1px solid rgba(237, 73, 86, 0.35);

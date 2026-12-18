@@ -65,7 +65,23 @@ export const api = {
     }),
   deleteNote: () => request('/api/notes', { method: 'DELETE' }),
   getConversations: () => request('/api/conversations'),
+  getArchived: () => request('/api/conversations?archived=1'),
   getRequests: () => request('/api/requests'),
+  setPin: (conversationId, pinned) =>
+    request(`/api/conversations/${encodeURIComponent(conversationId)}/pin`, {
+      method: 'POST',
+      body: JSON.stringify({ pinned })
+    }),
+  setArchive: (conversationId, archived) =>
+    request(`/api/conversations/${encodeURIComponent(conversationId)}/archive`, {
+      method: 'POST',
+      body: JSON.stringify({ archived })
+    }),
+  setChatTheme: (conversationId, theme) =>
+    request(`/api/conversations/${encodeURIComponent(conversationId)}/theme`, {
+      method: 'POST',
+      body: JSON.stringify({ theme })
+    }),
   acceptRequest: (conversationId) =>
     request(`/api/conversations/${encodeURIComponent(conversationId)}/accept`, { method: 'POST' }),
   declineRequest: (conversationId) =>
