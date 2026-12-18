@@ -1025,6 +1025,101 @@ async function createApp(options = {}) {
 
   // --- USERS & CONVERSATIONS ---
 
+  // --- FOLLOW SYSTEM (social layer only — DM/request rules unchanged) ---
+
+  async function getSocialCounts(userId, viewerId) {
+    const followers = await db.get('SELECT COUNT(*) AS c FROM follows WHERE followee_id = ?', userId);
+    const following = await db.get('SELECT COUNT(*) AS c FROM follows WHERE follower_id = ?', userId);
+    const isFollowing = await db.get(
+      'SELECT 1 AS x FROM follows WHERE follower_id = ? AND followee_id = ?',
+      viewerId,
+      userId
+    );
+    const isFollowedBy = await db.get(
+      'SELECT 1 AS x FROM follows WHERE follower_id = ? AND followee_id = ?',
+      userId,
+      viewerId
+    );
+    return {
+      followersCount: Number(followers?.c || 0),
+      followingCount: Number(following?.c || 0),
+      isFollowing: Boolean(isFollowing),
+      isFollowedBy: Boolean(isFollowedBy)
+    };
+  }
+
+  app.get('/api/users/:id/social', requireAuth, asyncHandler(async (req, res) => {
+    const target = await db.get('SELECT id FROM users WHERE id = ?', req.params.id);
+    if (!target) return res.status(404).json({ error: 'User not found.' });
+    return res.json(await getSocialCounts(target.id, req.user.id));
+  }));
+
+  app.post('/api/users/:id/follow', requireAuth, asyncHandler(async (req, res) => {
+    const targetId = req.params.id;
+    if (!targetId || targetId === req.user.id) {
+      return res.status(400).json({ error: 'Cannot follow yourself.' });
+    }
+    const target = await db.get('SELECT * FROM users WHERE id = ?', targetId);
+    if (!target) return res.status(404).json({ error: 'User not found.' });
+    const result = await db.run(
+      'INSERT INTO follows (follower_id, followee_id, created_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING',
+      req.user.id,
+      targetId,
+      Date.now()
+    );
+    if (result.changes > 0) {
+      const me = await db.get('SELECT * FROM users WHERE id = ?', req.user.id);
+      emitToUser(targetId, {
+        type: 'follow:new',
+        follower: toPublicUser(me, getOnlineUserIds())
+      });
+    }
+    return res.json({ ok: true, following: true, ...(await getSocialCounts(targetId, req.user.id)) });
+  }));
+
+  app.delete('/api/users/:id/follow', requireAuth, asyncHandler(async (req, res) => {
+    const targetId = req.params.id;
+    if (!targetId || targetId === req.user.id) {
+      return res.status(400).json({ error: 'Cannot unfollow yourself.' });
+    }
+    const target = await db.get('SELECT id FROM users WHERE id = ?', targetId);
+    if (!target) return res.status(404).json({ error: 'User not found.' });
+    await db.run('DELETE FROM follows WHERE follower_id = ? AND followee_id = ?', req.user.id, targetId);
+    return res.json({ ok: true, following: false, ...(await getSocialCounts(targetId, req.user.id)) });
+  }));
+
+  async function sendFollowList(req, res, direction) {
+    const target = await db.get('SELECT id FROM users WHERE id = ?', req.params.id);
+    if (!target) return res.status(404).json({ error: 'User not found.' });
+    const rows = direction === 'followers'
+      ? await db.all(
+          `SELECT u.* FROM follows f JOIN users u ON u.id = f.follower_id
+           WHERE f.followee_id = ? ORDER BY f.created_at DESC LIMIT 100`,
+          target.id
+        )
+      : await db.all(
+          `SELECT u.* FROM follows f JOIN users u ON u.id = f.followee_id
+           WHERE f.follower_id = ? ORDER BY f.created_at DESC LIMIT 100`,
+          target.id
+        );
+    const onlineIds = getOnlineUserIds();
+    const users = [];
+    for (const row of rows) {
+      const pub = toPublicUser(row, onlineIds);
+      const f = await db.get(
+        'SELECT 1 AS x FROM follows WHERE follower_id = ? AND followee_id = ?',
+        req.user.id,
+        row.id
+      );
+      pub.isFollowing = Boolean(f);
+      users.push(pub);
+    }
+    return res.json({ users, count: users.length });
+  }
+
+  app.get('/api/users/:id/followers', requireAuth, asyncHandler((req, res) => sendFollowList(req, res, 'followers')));
+  app.get('/api/users/:id/following', requireAuth, asyncHandler((req, res) => sendFollowList(req, res, 'following')));
+
   app.get('/api/users', requireAuth, asyncHandler(async (req, res) => {
     const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
     const onlineIds = getOnlineUserIds();

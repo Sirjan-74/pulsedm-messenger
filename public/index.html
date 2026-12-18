@@ -432,6 +432,12 @@
                   </div>
                 </div>
 
+                <div id="info-follow-section" class="info-section hidden">
+                  <p id="follow-badge" class="follow-badge hidden">Follows you</p>
+                  <p id="follow-counts" class="muted-hint"></p>
+                  <button id="follow-toggle-btn" class="btn-primary btn-sm" style="width:100%" type="button">Follow</button>
+                </div>
+
                 <div id="info-block-section" class="info-section hidden">
                   <button id="block-toggle-btn" class="btn-danger" style="width:100%" type="button">Block User</button>
                 </div>
@@ -495,6 +501,22 @@
     </div>
 
     <!-- PROFILE & SECURITY MODAL -->
+    <div id="follow-list-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card modal-follows">
+        <div class="modal-header">
+          <h3 id="follow-list-title">Followers</h3>
+          <button id="close-follow-list-modal" class="icon-btn" type="button">&times;</button>
+        </div>
+        <div class="modal-body">
+          <div class="follow-tabs">
+            <button id="follow-tab-followers" class="follow-tab active" type="button">Followers</button>
+            <button id="follow-tab-following" class="follow-tab" type="button">Following</button>
+          </div>
+          <div id="follow-list" class="info-members-list"></div>
+        </div>
+      </div>
+    </div>
+
     <div id="profile-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
       <div class="modal-card modal-profile">
         <div class="modal-header">
@@ -509,6 +531,15 @@
               <input id="avatar-file-input" type="file" accept="image/jpeg,image/png,image/gif,image/webp" hidden />
               <p class="muted-hint">JPG, PNG, GIF or WebP up to 5 MB</p>
             </div>
+          </div>
+
+          <div class="follow-stats-row">
+            <button id="profile-followers-btn" class="stat-chip" type="button">
+              <strong id="profile-followers-count">0</strong> Followers
+            </button>
+            <button id="profile-following-btn" class="stat-chip" type="button">
+              <strong id="profile-following-count">0</strong> Following
+            </button>
           </div>
 
           <form id="profile-form" class="modal-form">

@@ -2151,6 +2151,100 @@ textarea {
   background-image: linear-gradient(165deg, #230d18 0%, #551730 55%, #8a2749 100%);
 }
 
+/* Follow system & friend lists */
+.follow-stats-row {
+  display: flex;
+  gap: 10px;
+  margin: 4px 0 8px;
+}
+
+.stat-chip {
+  flex: 1;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 8px;
+  cursor: pointer;
+  color: var(--text);
+  font-size: 13px;
+  font-family: var(--font);
+}
+
+.stat-chip:hover {
+  background: var(--hover);
+}
+
+.stat-chip strong {
+  display: block;
+  font-size: 16px;
+  margin-bottom: 2px;
+}
+
+.follow-badge {
+  display: inline-block;
+  margin: 0 0 4px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgba(0, 149, 246, 0.15);
+  color: var(--ig-accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.follow-tabs {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.follow-tab {
+  flex: 1;
+  padding: 8px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  font-weight: 600;
+  font-family: var(--font);
+}
+
+.follow-tab.active {
+  background: var(--ig-accent);
+  border-color: var(--ig-accent);
+  color: #fff;
+}
+
+.follow-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px;
+  border-radius: 12px;
+  cursor: pointer;
+}
+
+.follow-row:hover {
+  background: var(--hover);
+}
+
+.follow-row-info {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.follow-row-name {
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.follow-row-handle {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 /* Delete account (profile modal) */
 .delete-account-section {
   border: 1px solid rgba(237, 73, 86, 0.35);

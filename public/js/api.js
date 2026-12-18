@@ -82,6 +82,13 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ theme })
     }),
+  followUser: (userId) =>
+    request(`/api/users/${encodeURIComponent(userId)}/follow`, { method: 'POST' }),
+  unfollowUser: (userId) =>
+    request(`/api/users/${encodeURIComponent(userId)}/follow`, { method: 'DELETE' }),
+  getUserSocial: (userId) => request(`/api/users/${encodeURIComponent(userId)}/social`),
+  getFollowers: (userId) => request(`/api/users/${encodeURIComponent(userId)}/followers`),
+  getFollowing: (userId) => request(`/api/users/${encodeURIComponent(userId)}/following`),
   acceptRequest: (conversationId) =>
     request(`/api/conversations/${encodeURIComponent(conversationId)}/accept`, { method: 'POST' }),
   declineRequest: (conversationId) =>
