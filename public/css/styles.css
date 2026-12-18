@@ -1973,6 +1973,29 @@ textarea {
   font-size: 11.5px;
 }
 
+/* Chat actions (info drawer) */
+.chat-action-buttons {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.btn-block {
+  width: 100%;
+}
+
+/* Delete account (profile modal) */
+.delete-account-section {
+  border: 1px solid rgba(237, 73, 86, 0.35);
+  background: rgba(237, 73, 86, 0.06);
+  border-radius: 14px;
+  padding: 12px;
+}
+
+.delete-account-section h4 {
+  color: var(--danger);
+}
+
 /* --- WEBRTC CALL OVERLAY --- */
 .call-overlay {
   position: fixed;

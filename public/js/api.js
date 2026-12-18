@@ -96,6 +96,15 @@ export const api = {
     request(`/api/conversations/${encodeURIComponent(conversationId)}/vanish/clear`, { method: 'POST' }),
   getSharedMedia: (conversationId) =>
     request(`/api/conversations/${encodeURIComponent(conversationId)}/media`),
+  deleteChat: (conversationId) =>
+    request(`/api/conversations/${encodeURIComponent(conversationId)}`, { method: 'DELETE' }),
+  clearChat: (conversationId) =>
+    request(`/api/conversations/${encodeURIComponent(conversationId)}/clear`, { method: 'POST' }),
+  deleteAccount: (password) =>
+    request('/api/account', {
+      method: 'DELETE',
+      body: JSON.stringify({ password })
+    }),
   getBlockedUsers: () => request('/api/blocks'),
   blockUser: (userId) => request(`/api/users/${encodeURIComponent(userId)}/block`, { method: 'POST' }),
   unblockUser: (userId) => request(`/api/users/${encodeURIComponent(userId)}/block`, { method: 'DELETE' }),

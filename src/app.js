@@ -606,6 +606,77 @@ async function createApp(options = {}) {
     return res.json({ ok: true, current: isCurrent });
   }));
 
+  // --- ACCOUNT DELETION (hard delete, password-confirmed) ---
+
+  app.delete('/api/account', authLimiter, requireAuth, asyncHandler(async (req, res) => {
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!password) {
+      return res.status(400).json({ error: 'Password is required to delete your account.' });
+    }
+    if (!verifyPassword(password, req.user.password_hash)) {
+      return res.status(401).json({ error: 'Password is incorrect. Account not deleted.' });
+    }
+
+    const userId = req.user.id;
+
+    // 1) Conversations I take part in (needed for events + disk-file scope).
+    const myConvs = await db.all(
+      `SELECT DISTINCT c.id, c.is_group FROM conversations c
+       LEFT JOIN conversation_members cm ON cm.conversation_id = c.id AND cm.user_id = ?
+       WHERE c.user1_id = ? OR c.user2_id = ? OR cm.user_id IS NOT NULL`,
+      userId,
+      userId,
+      userId
+    );
+
+    // 2) Tell the other members BEFORE the wipe:
+    //    - DMs vanish for them entirely
+    //    - groups stay, but refresh so my messages/membership disappear
+    for (const c of myConvs) {
+      if (c.is_group) {
+        await emitToConversation(c.id, { type: 'conversation:refresh', conversationId: c.id }, userId);
+      } else {
+        await emitToConversation(c.id, { type: 'conversation:deleted', conversationId: c.id }, userId);
+      }
+    }
+
+    // 3) Disk files to remove: everything I uploaded, plus every file inside
+    //    my DMs (including the peer's copies — those conversations are wiped).
+    //    Other people's media in shared groups is intentionally preserved.
+    const fileRows = await db.all(
+      `SELECT stored_name FROM media_files
+       WHERE uploader_id = ?
+          OR conversation_id IN (
+            SELECT id FROM conversations
+            WHERE is_group = 0 AND (user1_id = ? OR user2_id = ?)
+          )`,
+      userId,
+      userId,
+      userId
+    );
+
+    // 4) Hard delete — FK cascades remove sessions, messages, members, DMs,
+    //    notes, blocks and the user row itself (SQLite FKs + Postgres).
+    await db.run('DELETE FROM users WHERE id = ?', userId);
+
+    // 5) Remove stored files from disk (SQLite storage mode).
+    if (!db.isPostgres) {
+      for (const f of fileRows) {
+        fs.rmSync(path.join(uploadDir, path.basename(f.stored_name)), { force: true });
+      }
+    }
+
+    // 6) Close every live WebSocket belonging to the deleted account.
+    const sockets = userSockets.get(userId);
+    if (sockets) {
+      for (const ws of sockets) ws.close(4001, 'Account deleted');
+      userSockets.delete(userId);
+    }
+
+    res.clearCookie(COOKIE_NAME, { path: '/' });
+    return res.json({ ok: true });
+  }));
+
   // --- NOTES (24-Hour Instagram Inbox Statuses) ---
 
   app.get('/api/notes', requireAuth, asyncHandler(async (req, res) => {
@@ -776,9 +847,10 @@ async function createApp(options = {}) {
     const convs = await db.all(
       `SELECT DISTINCT c.*
        FROM conversations c
-       LEFT JOIN conversation_members cm ON cm.conversation_id = c.id
-       WHERE (cm.user_id = ? OR c.user1_id = ? OR c.user2_id = ?)
+       LEFT JOIN conversation_members mine ON mine.conversation_id = c.id AND mine.user_id = ?
+       WHERE (c.user1_id = ? OR c.user2_id = ? OR mine.user_id IS NOT NULL)
          AND (c.request_state = ? OR c.created_by = ?)
+         AND COALESCE(mine.hidden, 0) = 0
        ORDER BY c.updated_at DESC`,
       req.user.id,
       req.user.id,
@@ -805,8 +877,13 @@ async function createApp(options = {}) {
          AND COALESCE(c.created_by, '') != ?
          AND (c.user1_id = ? OR c.user2_id = ?)
          AND EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id)
+         AND EXISTS (
+           SELECT 1 FROM conversation_members cm
+           WHERE cm.conversation_id = c.id AND cm.user_id = ? AND COALESCE(cm.hidden, 0) = 0
+         )
        ORDER BY c.updated_at DESC`,
       REQUEST_PENDING,
+      req.user.id,
       req.user.id,
       req.user.id,
       req.user.id
@@ -898,6 +975,12 @@ async function createApp(options = {}) {
     // The assistant bot is exempt so its welcome chat lands in the inbox.
     const requestState = target.is_bot ? REQUEST_NONE : REQUEST_PENDING;
     const conv = await getOrCreateConversation(db, req.user.id, target.id, requestState);
+    // Actively opening a chat revokes any earlier "delete chat for me" hiding.
+    await db.run(
+      'UPDATE conversation_members SET hidden = 0 WHERE conversation_id = ? AND user_id = ?',
+      conv.id,
+      req.user.id
+    );
     const onlineIds = getOnlineUserIds();
     return res.status(201).json({
       conversation: await buildConversationSummary(conv, req.user.id, onlineIds)
@@ -1059,6 +1142,76 @@ async function createApp(options = {}) {
     }
     const clearedIds = await purgeSeenVanishMessages(conv.id);
     return res.json({ clearedIds });
+  }));
+
+  // --- DELETE CHAT (for me) & CLEAR CHAT (unsend everything) ---
+
+  app.delete('/api/conversations/:id', requireAuth, asyncHandler(async (req, res) => {
+    const conv = await db.get('SELECT * FROM conversations WHERE id = ?', req.params.id);
+    if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
+    if (!(await isConversationParticipant(db, conv, req.user.id))) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
+
+    const mine = await db.get(
+      'SELECT user_id FROM conversation_members WHERE conversation_id = ? AND user_id = ?',
+      conv.id,
+      req.user.id
+    );
+    if (mine) {
+      await db.run(
+        'UPDATE conversation_members SET hidden = 1 WHERE conversation_id = ? AND user_id = ?',
+        conv.id,
+        req.user.id
+      );
+    } else {
+      // Legacy participant without a member row: insert one already hidden.
+      await db.run(
+        `INSERT INTO conversation_members (conversation_id, user_id, role, hidden, joined_at)
+         VALUES (?, ?, 'member', 1, ?) ON CONFLICT DO NOTHING`,
+        conv.id,
+        req.user.id,
+        Date.now()
+      );
+    }
+
+    // Hidden for me only — the other side keeps their copy. A new incoming
+    // message clears the flag so the chat reappears (Instagram behavior).
+    return res.json({ ok: true });
+  }));
+
+  app.post('/api/conversations/:id/clear', requireAuth, asyncHandler(async (req, res) => {
+    const conv = await db.get('SELECT * FROM conversations WHERE id = ?', req.params.id);
+    if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
+    if (!(await isConversationParticipant(db, conv, req.user.id))) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
+
+    const mediaRows = await db.all(
+      'SELECT id, stored_name FROM media_files WHERE conversation_id = ?',
+      conv.id
+    );
+    if (!db.isPostgres) {
+      for (const m of mediaRows) {
+        fs.rmSync(path.join(uploadDir, path.basename(m.stored_name)), { force: true });
+      }
+    }
+    await db.run('DELETE FROM media_files WHERE conversation_id = ?', conv.id);
+
+    const result = await db.run(
+      `UPDATE messages
+       SET is_deleted = 1, body = '', reactions_json = '{}', media_id = NULL
+       WHERE conversation_id = ? AND is_deleted = 0`,
+      conv.id
+    );
+    await db.run('UPDATE conversations SET updated_at = ? WHERE id = ?', Date.now(), conv.id);
+
+    await emitToConversation(conv.id, {
+      type: 'chat:cleared',
+      conversationId: conv.id
+    });
+
+    return res.json({ ok: true, cleared: result.changes });
   }));
 
   app.get('/api/conversations/:id/media', requireAuth, asyncHandler(async (req, res) => {
@@ -1227,6 +1380,14 @@ async function createApp(options = {}) {
     const formatted = await formatMessageRow(db, insertedRow);
 
     await emitToConversation(conv.id, { type: 'message:new', message: formatted });
+
+    // A new message revokes other members' "delete chat for me" hiding, so a
+    // deleted conversation reappears in their inbox (Instagram behavior).
+    await db.run(
+      'UPDATE conversation_members SET hidden = 0 WHERE conversation_id = ? AND user_id != ?',
+      conv.id,
+      req.user.id
+    );
 
     if (!conv.is_group) {
       const peerId = conv.user1_id === req.user.id ? conv.user2_id : conv.user1_id;

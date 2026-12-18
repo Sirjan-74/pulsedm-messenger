@@ -143,6 +143,7 @@ async function createDatabase({ dbPath, databaseUrl } = {}) {
       conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       role TEXT DEFAULT 'member',
+      hidden INTEGER DEFAULT 0,
       joined_at BIGINT NOT NULL,
       PRIMARY KEY (conversation_id, user_id)
     );
@@ -203,6 +204,7 @@ async function createDatabase({ dbPath, databaseUrl } = {}) {
       ALTER TABLE messages ADD COLUMN IF NOT EXISTS is_vanish INTEGER DEFAULT 0;
       ALTER TABLE media_files ADD COLUMN IF NOT EXISTS data BYTEA;
       ALTER TABLE media_files ADD COLUMN IF NOT EXISTS original_name TEXT DEFAULT '';
+      ALTER TABLE conversation_members ADD COLUMN IF NOT EXISTS hidden INTEGER DEFAULT 0;
     `);
   }
 
@@ -265,6 +267,10 @@ async function migrateSqliteColumns(db) {
   }
   if (!mediaCols.some((c) => c.name === 'original_name')) {
     await db.exec('ALTER TABLE media_files ADD COLUMN original_name TEXT DEFAULT \'\';');
+  }
+  const memberCols = await db.all('PRAGMA table_info(conversation_members)');
+  if (!memberCols.some((c) => c.name === 'hidden')) {
+    await db.exec('ALTER TABLE conversation_members ADD COLUMN hidden INTEGER DEFAULT 0;');
   }
 }
 
