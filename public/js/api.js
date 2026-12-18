@@ -65,6 +65,14 @@ export const api = {
     }),
   deleteNote: () => request('/api/notes', { method: 'DELETE' }),
   getConversations: () => request('/api/conversations'),
+  getRequests: () => request('/api/requests'),
+  acceptRequest: (conversationId) =>
+    request(`/api/conversations/${encodeURIComponent(conversationId)}/accept`, { method: 'POST' }),
+  declineRequest: (conversationId) =>
+    request(`/api/conversations/${encodeURIComponent(conversationId)}/decline`, { method: 'POST' }),
+  getSessions: () => request('/api/profile/sessions'),
+  revokeSession: (sessionId) =>
+    request(`/api/profile/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }),
   createConversation: (userId) =>
     request('/api/conversations', {
       method: 'POST',

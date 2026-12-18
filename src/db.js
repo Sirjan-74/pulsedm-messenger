@@ -133,6 +133,7 @@ async function createDatabase({ dbPath, databaseUrl } = {}) {
       is_group INTEGER DEFAULT 0,
       title TEXT DEFAULT '',
       vanish_mode INTEGER DEFAULT 0,
+      request_state INTEGER DEFAULT 0,
       created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
       created_at BIGINT NOT NULL,
       updated_at BIGINT NOT NULL
@@ -153,6 +154,7 @@ async function createDatabase({ dbPath, databaseUrl } = {}) {
       kind TEXT NOT NULL,
       mime_type TEXT NOT NULL,
       stored_name TEXT NOT NULL,
+      original_name TEXT DEFAULT '',
       size_bytes INTEGER NOT NULL,
       duration_ms INTEGER DEFAULT 0,
       data ${blobType},
@@ -197,8 +199,10 @@ async function createDatabase({ dbPath, databaseUrl } = {}) {
   } else {
     await db.exec(`
       ALTER TABLE conversations ADD COLUMN IF NOT EXISTS vanish_mode INTEGER DEFAULT 0;
+      ALTER TABLE conversations ADD COLUMN IF NOT EXISTS request_state INTEGER DEFAULT 0;
       ALTER TABLE messages ADD COLUMN IF NOT EXISTS is_vanish INTEGER DEFAULT 0;
       ALTER TABLE media_files ADD COLUMN IF NOT EXISTS data BYTEA;
+      ALTER TABLE media_files ADD COLUMN IF NOT EXISTS original_name TEXT DEFAULT '';
     `);
   }
 
@@ -209,6 +213,7 @@ async function createDatabase({ dbPath, databaseUrl } = {}) {
     CREATE UNIQUE INDEX IF NOT EXISTS idx_dm_pair ON conversations(user1_id, user2_id) WHERE is_group = 0;
     CREATE INDEX IF NOT EXISTS idx_conv_members_user ON conversation_members(user_id);
     CREATE INDEX IF NOT EXISTS idx_notes_expires ON notes(expires_at);
+    CREATE INDEX IF NOT EXISTS idx_conversations_request ON conversations(request_state) WHERE request_state != 0;
   `);
 
   await backfillConversationMembers(db);
@@ -247,6 +252,9 @@ async function migrateSqliteColumns(db) {
   if (!convCols.some((c) => c.name === 'vanish_mode')) {
     await db.exec('ALTER TABLE conversations ADD COLUMN vanish_mode INTEGER DEFAULT 0;');
   }
+  if (!convCols.some((c) => c.name === 'request_state')) {
+    await db.exec('ALTER TABLE conversations ADD COLUMN request_state INTEGER DEFAULT 0;');
+  }
   const msgCols = await db.all('PRAGMA table_info(messages)');
   if (!msgCols.some((c) => c.name === 'is_vanish')) {
     await db.exec('ALTER TABLE messages ADD COLUMN is_vanish INTEGER DEFAULT 0;');
@@ -254,6 +262,9 @@ async function migrateSqliteColumns(db) {
   const mediaCols = await db.all('PRAGMA table_info(media_files)');
   if (!mediaCols.some((c) => c.name === 'data')) {
     await db.exec('ALTER TABLE media_files ADD COLUMN data BLOB;');
+  }
+  if (!mediaCols.some((c) => c.name === 'original_name')) {
+    await db.exec('ALTER TABLE media_files ADD COLUMN original_name TEXT DEFAULT \'\';');
   }
 }
 
@@ -339,7 +350,7 @@ function toPublicUser(row, onlineSet = null) {
   };
 }
 
-async function getOrCreateConversation(db, userA, userB) {
+async function getOrCreateConversation(db, userA, userB, requestState = 0) {
   const [user1, user2] = userA < userB ? [userA, userB] : [userB, userA];
   const existing = await db.get(
     'SELECT * FROM conversations WHERE is_group = 0 AND user1_id = ? AND user2_id = ?',
@@ -351,11 +362,12 @@ async function getOrCreateConversation(db, userA, userB) {
   const id = crypto.randomUUID();
   const now = Date.now();
   await db.run(
-    `INSERT INTO conversations (id, user1_id, user2_id, is_group, title, created_by, created_at, updated_at)
-     VALUES (?, ?, ?, 0, '', ?, ?, ?)`,
+    `INSERT INTO conversations (id, user1_id, user2_id, is_group, title, request_state, created_by, created_at, updated_at)
+     VALUES (?, ?, ?, 0, '', ?, ?, ?, ?)`,
     id,
     user1,
     user2,
+    requestState,
     userA,
     now,
     now
@@ -477,7 +489,7 @@ async function formatMessageRow(db, row) {
   let media = null;
   if (!row.is_deleted && row.media_id) {
     const mediaRow = await db.get(
-      'SELECT id, kind, mime_type, size_bytes, duration_ms FROM media_files WHERE id = ?',
+      'SELECT id, kind, mime_type, stored_name, original_name, size_bytes, duration_ms FROM media_files WHERE id = ?',
       row.media_id
     );
     if (mediaRow) {
@@ -485,6 +497,7 @@ async function formatMessageRow(db, row) {
         id: mediaRow.id,
         kind: mediaRow.kind,
         mimeType: mediaRow.mime_type,
+        originalName: mediaRow.original_name || null,
         sizeBytes: mediaRow.size_bytes,
         durationMs: mediaRow.duration_ms,
         url: `/api/media/${mediaRow.id}`
