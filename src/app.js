@@ -135,6 +135,145 @@ async function createApp(options = {}) {
     }
   }
 
+  // --- WEB PUSH (VAPID) ---
+  // Pushes are only sent to members with NO live WebSocket — online clients
+  // already render in-page chime + desktop notifications.
+  const pushLib = options.pushLib || require('web-push');
+  let cachedVapid = null;
+
+  async function resolveVapidKeys() {
+    if (cachedVapid) return cachedVapid;
+    const envPub = process.env.VAPID_PUBLIC_KEY;
+    const envPriv = process.env.VAPID_PRIVATE_KEY;
+    if (envPub && envPriv && envPub.length >= 60 && envPriv.length >= 40) {
+      cachedVapid = {
+        publicKey: envPub,
+        privateKey: envPriv,
+        subject: process.env.VAPID_SUBJECT || 'mailto:support@pulsedm.app'
+      };
+      return cachedVapid;
+    }
+    const existing = await db.get('SELECT value FROM app_settings WHERE key = ?', 'vapid_keys');
+    if (existing && existing.value) {
+      try {
+        const parsed = JSON.parse(existing.value);
+        if (parsed.publicKey && parsed.privateKey) {
+          cachedVapid = parsed;
+          return cachedVapid;
+        }
+      } catch {
+        // fall through and regenerate
+      }
+    }
+    const generated = await pushLib.generateVAPIDKeys();
+    const record = {
+      publicKey: generated.publicKey,
+      privateKey: generated.privateKey,
+      subject: 'mailto:support@pulsedm.app'
+    };
+    await db.run(
+      `INSERT INTO app_settings (key, value) VALUES ('vapid_keys', ?) ON CONFLICT (key) DO NOTHING`,
+      JSON.stringify(record)
+    );
+    const stored = await db.get('SELECT value FROM app_settings WHERE key = ?', 'vapid_keys');
+    cachedVapid = stored ? JSON.parse(stored.value) : record;
+    return cachedVapid;
+  }
+
+  async function sendPushToUser(userId, payload) {
+    if (options.disablePush) return;
+    let subs;
+    try {
+      subs = await db.all('SELECT * FROM push_subscriptions WHERE user_id = ?', userId);
+    } catch {
+      return;
+    }
+    if (!subs || subs.length === 0) return;
+
+    let vapid;
+    try {
+      vapid = await resolveVapidKeys();
+    } catch {
+      return;
+    }
+
+    for (const s of subs) {
+      try {
+        await pushLib.sendNotification(
+          { endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } },
+          JSON.stringify(payload),
+          {
+            vapidDetails: {
+              subject: vapid.subject,
+              publicKey: vapid.publicKey,
+              privateKey: vapid.privateKey
+            },
+            TTL: 60 * 60 * 24
+          }
+        );
+      } catch (err) {
+        const status = err && err.statusCode;
+        if (status === 404 || status === 410) {
+          // Subscription expired or was unsubscribed — clean it up.
+          await db.run('DELETE FROM push_subscriptions WHERE id = ?', s.id).catch(() => {});
+        }
+        // Other errors (network, 429, 5xx): keep the subscription.
+      }
+    }
+  }
+
+  function pushPreview(message) {
+    if (!message) return 'New message';
+    if (message.isDeleted) return 'Message unsent';
+    if (message.type === 'image') return message.body ? `📷 ${message.body}` : '📷 Photo';
+    if (message.type === 'audio') return '🎤 Voice message';
+    if (message.type === 'file') return `📎 ${message.media?.originalName || 'Document'}`;
+    return String(message.body || '').slice(0, 140);
+  }
+
+  async function pushMessageNotification(conv, message, requestPending) {
+    try {
+      const sender = message?.sender || null;
+      if (!sender) return;
+      let targets = [];
+      if (conv.is_group) {
+        const memberIds = await getConversationMemberIds(db, conv.id);
+        targets = memberIds.filter((id) => id !== sender.id);
+      } else {
+        const peerId = conv.user1_id === sender.id ? conv.user2_id : conv.user1_id;
+        if (peerId) targets = [peerId];
+      }
+
+      for (const uid of targets) {
+        const sockets = userSockets.get(uid);
+        if (sockets && sockets.size > 0) continue; // online — page handles it
+
+        const mutedRow = await db.get(
+          'SELECT muted FROM conversation_members WHERE conversation_id = ? AND user_id = ?',
+          conv.id,
+          uid
+        );
+        if (mutedRow && mutedRow.muted) continue;
+
+        const title = requestPending && !conv.is_group
+          ? `📩 Message request from ${sender.displayName}`
+          : conv.is_group
+            ? `${sender.displayName} · ${conv.title || 'Group'}`
+            : sender.displayName;
+
+        await sendPushToUser(uid, {
+          type: 'message',
+          title,
+          body: pushPreview(message),
+          tag: `msg-${conv.id}`,
+          url: `/?conv=${conv.id}`
+        });
+      }
+    } catch {
+      // never let push failures affect message delivery
+    }
+  }
+
   async function broadcastPresence(userId, isOnline) {
     const peers = await db.all(
       `SELECT DISTINCT cm2.user_id
@@ -185,8 +324,15 @@ async function createApp(options = {}) {
       ? await getBlockState(db, currentUserId, otherUser.id)
       : { blockedByMe: false, blockedMe: false, anyBlocked: false };
 
+    const myMember = await db.get(
+      'SELECT muted FROM conversation_members WHERE conversation_id = ? AND user_id = ?',
+      conv.id,
+      currentUserId
+    );
+
     return {
       id: conv.id,
+      mutedForMe: Boolean(myMember?.muted),
       isGroup: Boolean(conv.is_group),
       title: conv.is_group ? (conv.title || 'Group Chat') : (otherUser?.displayName || 'Chat'),
       vanishMode: Boolean(conv.vanish_mode),
@@ -674,6 +820,60 @@ async function createApp(options = {}) {
     }
 
     res.clearCookie(COOKIE_NAME, { path: '/' });
+    return res.json({ ok: true });
+  }));
+
+  // --- WEB PUSH SUBSCRIPTIONS ---
+
+  app.get('/api/push/public-key', requireAuth, asyncHandler(async (_req, res) => {
+    try {
+      const vapid = await resolveVapidKeys();
+      return res.json({ publicKey: vapid.publicKey });
+    } catch {
+      return res.status(503).json({ error: 'Push notifications are unavailable right now.' });
+    }
+  }));
+
+  app.post('/api/push/subscribe', requireAuth, asyncHandler(async (req, res) => {
+    const sub = req.body?.subscription;
+    const endpoint = typeof sub?.endpoint === 'string' ? sub.endpoint : '';
+    const p256dh = typeof sub?.keys?.p256dh === 'string' ? sub.keys.p256dh : '';
+    const auth = typeof sub?.keys?.auth === 'string' ? sub.keys.auth : '';
+    if (!endpoint || endpoint.length > 1024 || !p256dh || !auth || p256dh.length > 250 || auth.length > 250) {
+      return res.status(400).json({ error: 'Invalid push subscription.' });
+    }
+    if (!/^https:\/\//.test(endpoint)) {
+      return res.status(400).json({ error: 'Push endpoint must be HTTPS.' });
+    }
+    const ua = String(req.headers['user-agent'] || '').slice(0, 200);
+    // Same browser endpoint re-subscribing (e.g. account switch) reassigns it.
+    await db.run(
+      `INSERT INTO push_subscriptions (id, user_id, endpoint, p256dh, auth, user_agent, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (endpoint) DO UPDATE SET
+         user_id = excluded.user_id,
+         p256dh = excluded.p256dh,
+         auth = excluded.auth,
+         user_agent = excluded.user_agent`,
+      crypto.randomUUID(),
+      req.user.id,
+      endpoint,
+      p256dh,
+      auth,
+      ua,
+      Date.now()
+    );
+    return res.json({ ok: true });
+  }));
+
+  app.post('/api/push/unsubscribe', requireAuth, asyncHandler(async (req, res) => {
+    const endpoint = typeof req.body?.endpoint === 'string' ? req.body.endpoint : '';
+    if (!endpoint) return res.status(400).json({ error: 'endpoint is required.' });
+    await db.run(
+      'DELETE FROM push_subscriptions WHERE endpoint = ? AND user_id = ?',
+      endpoint,
+      req.user.id
+    );
     return res.json({ ok: true });
   }));
 
@@ -1214,6 +1414,39 @@ async function createApp(options = {}) {
     return res.json({ ok: true, cleared: result.changes });
   }));
 
+  app.post('/api/conversations/:id/mute', requireAuth, asyncHandler(async (req, res) => {
+    const conv = await db.get('SELECT * FROM conversations WHERE id = ?', req.params.id);
+    if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
+    if (!(await isConversationParticipant(db, conv, req.user.id))) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
+    const muted = Boolean(req.body?.muted);
+    const mine = await db.get(
+      'SELECT user_id FROM conversation_members WHERE conversation_id = ? AND user_id = ?',
+      conv.id,
+      req.user.id
+    );
+    if (mine) {
+      await db.run(
+        'UPDATE conversation_members SET muted = ? WHERE conversation_id = ? AND user_id = ?',
+        muted ? 1 : 0,
+        conv.id,
+        req.user.id
+      );
+    } else {
+      await db.run(
+        `INSERT INTO conversation_members (conversation_id, user_id, role, muted, joined_at)
+         VALUES (?, ?, 'member', ?, ?) ON CONFLICT DO NOTHING`,
+        conv.id,
+        req.user.id,
+        muted ? 1 : 0,
+        Date.now()
+      );
+    }
+    emitToUser(req.user.id, { type: 'conversation:muted', conversationId: conv.id, muted });
+    return res.json({ ok: true, muted });
+  }));
+
   app.get('/api/conversations/:id/media', requireAuth, asyncHandler(async (req, res) => {
     const conv = await db.get('SELECT * FROM conversations WHERE id = ?', req.params.id);
     if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
@@ -1379,7 +1612,12 @@ async function createApp(options = {}) {
     const insertedRow = await db.get('SELECT * FROM messages WHERE id = ?', msgId);
     const formatted = await formatMessageRow(db, insertedRow);
 
-    await emitToConversation(conv.id, { type: 'message:new', message: formatted });
+    const requestPendingForPeer = (conv.request_state || REQUEST_NONE) === REQUEST_PENDING;
+    await emitToConversation(conv.id, {
+      type: 'message:new',
+      message: formatted,
+      requestPending: requestPendingForPeer && !conv.is_group
+    });
 
     // A new message revokes other members' "delete chat for me" hiding, so a
     // deleted conversation reappears in their inbox (Instagram behavior).
@@ -1388,6 +1626,9 @@ async function createApp(options = {}) {
       conv.id,
       req.user.id
     );
+
+    // Web Push for members who are currently offline (no live WebSocket).
+    pushMessageNotification(conv, formatted, requestPendingForPeer).catch(() => {});
 
     if (!conv.is_group) {
       const peerId = conv.user1_id === req.user.id ? conv.user2_id : conv.user1_id;

@@ -105,12 +105,28 @@
                 <line x1="12" y1="15" x2="12" y2="3"/>
               </svg>
             </button>
-            <button id="notif-toggle-btn" class="icon-btn" type="button" title="Notification Sound &amp; Alerts" aria-label="Toggle notification alerts">
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
-                <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/>
-                <path d="M13.73 21a2 2 0 0 1-3.46 0"/>
-              </svg>
-            </button>
+            <div class="notif-anchor">
+              <button id="notif-toggle-btn" class="icon-btn" type="button" title="Notification Settings" aria-label="Notification settings">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/>
+                  <path d="M13.73 21a2 2 0 0 1-3.46 0"/>
+                </svg>
+                <span id="notif-denied-dot" class="notif-denied-dot hidden" title="Browser notification permission denied"></span>
+              </button>
+              <div id="notif-popover" class="notif-popover hidden" role="dialog" aria-label="Notification settings">
+                <div class="notif-pop-title">Notifications</div>
+                <label class="notif-opt" for="notif-sound-cb">
+                  <input type="checkbox" id="notif-sound-cb" />
+                  <span>🔊 Sound effects</span>
+                </label>
+                <label class="notif-opt" for="notif-desktop-cb">
+                  <input type="checkbox" id="notif-desktop-cb" />
+                  <span>🖥️ Desktop alerts</span>
+                </label>
+                <button id="notif-perm-btn" class="btn-secondary btn-block hidden" type="button">Enable browser permission</button>
+                <p id="notif-perm-hint" class="notif-perm-hint hidden">⚠️ Browser permission denied — allow notifications for this site in your browser settings.</p>
+              </div>
+            </div>
             <button id="theme-toggle-btn" class="icon-btn" type="button" title="Toggle Dark/Light Mode" aria-label="Toggle theme">
               <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
                 <circle cx="12" cy="12" r="5"/>
@@ -396,6 +412,7 @@
                 <div id="info-chat-actions" class="info-section">
                   <h4>Chat Actions</h4>
                   <div class="chat-action-buttons">
+                    <button id="mute-chat-btn" class="btn-secondary" type="button">🔕 Mute notifications</button>
                     <button id="clear-chat-btn" class="btn-secondary" type="button">Clear all messages</button>
                     <button id="delete-chat-btn" class="btn-danger" type="button">Delete chat (for me)</button>
                   </div>

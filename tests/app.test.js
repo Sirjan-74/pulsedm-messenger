@@ -11,6 +11,24 @@ let appCtx;
 let baseUrl;
 let wsUrl;
 
+// Recording web-push stub: tracks attempts vs successful deliveries and
+// simulates an expired (410) endpoint for cleanup tests.
+const pushAttempts = [];
+const pushDeliveries = [];
+const pushLibStub = {
+  generateVAPIDKeys: async () => ({ publicKey: 'TEST_PUBLIC_KEY', privateKey: 'TEST_PRIVATE_KEY' }),
+  sendNotification: async (subscription, payload) => {
+    pushAttempts.push(subscription.endpoint);
+    if (subscription.endpoint.includes('expired')) {
+      const err = new Error('Gone');
+      err.statusCode = 410;
+      throw err;
+    }
+    pushDeliveries.push({ endpoint: subscription.endpoint, payload: JSON.parse(payload) });
+    return { statusCode: 204 };
+  }
+};
+
 function extractCookie(res) {
   const setCookie = res.headers.get('set-cookie');
   if (!setCookie) return null;
@@ -68,7 +86,8 @@ before(async () => {
     uploadDir: path.join(tmpDir, 'uploads'),
     secretFilePath: path.join(tmpDir, '.secret'),
     databaseUrl: '',
-    disableRateLimit: true
+    disableRateLimit: true,
+    pushLib: pushLibStub
   });
   await new Promise((resolve) => {
     appCtx.server.listen(0, '127.0.0.1', resolve);
@@ -1080,4 +1099,245 @@ test('hard account deletion wipes data, frees the username, and notifies peers',
   );
 
   frankWs.close();
+});
+
+test('web push: subscribe/unsubscribe, deliver offline, skip online, clean expired', async () => {
+  const peteSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'pete', displayName: 'Pete', email: 'pete@example.com', password: 'Password123!' }
+  });
+  const peteCookie = peteSignup.cookie;
+  const peteId = peteSignup.data.user.id;
+
+  const quinnSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'quinn', displayName: 'Quinn', email: 'quinn@example.com', password: 'Password123!' }
+  });
+  const quinnCookie = quinnSignup.cookie;
+  const quinnId = quinnSignup.data.user.id;
+
+  // Public key endpoint: auth required, returns the VAPID key
+  const noAuth = await apiReq('/api/push/public-key');
+  assert.equal(noAuth.res.status, 401);
+  const pubKey = await apiReq('/api/push/public-key', { cookie: quinnCookie });
+  assert.equal(pubKey.res.status, 200);
+  assert.equal(pubKey.data.publicKey, 'TEST_PUBLIC_KEY');
+
+  // Validation: missing keys and non-HTTPS endpoints are rejected
+  const badSub = await apiReq('/api/push/subscribe', {
+    method: 'POST',
+    cookie: quinnCookie,
+    body: { subscription: { endpoint: 'https://push.example.com/x' } }
+  });
+  assert.equal(badSub.res.status, 400);
+  const httpSub = await apiReq('/api/push/subscribe', {
+    method: 'POST',
+    cookie: quinnCookie,
+    body: { subscription: { endpoint: 'http://push.example.com/x', keys: { p256dh: 'k', auth: 'a' } } }
+  });
+  assert.equal(httpSub.res.status, 400);
+
+  // Valid subscriptions
+  const GOOD = 'https://push.example.com/quinn-main';
+  const EXPIRED = 'https://push.example.com/quinn-expired-410';
+  const sub1 = await apiReq('/api/push/subscribe', {
+    method: 'POST',
+    cookie: quinnCookie,
+    body: { subscription: { endpoint: GOOD, keys: { p256dh: 'fake-p256dh', auth: 'fake-auth' } } }
+  });
+  assert.equal(sub1.res.status, 200);
+  await apiReq('/api/push/subscribe', {
+    method: 'POST',
+    cookie: quinnCookie,
+    body: { subscription: { endpoint: EXPIRED, keys: { p256dh: 'k2', auth: 'a2' } } }
+  });
+
+  // Pete starts a DM with Quinn (stays a pending request — Quinn is offline)
+  const convRes = await apiReq('/api/conversations', {
+    method: 'POST',
+    cookie: peteCookie,
+    body: { userId: quinnId }
+  });
+  const convId = convRes.data.conversation.id;
+
+  const countAttempts = (ep) => pushAttempts.filter((x) => x === ep).length;
+
+  // Quinn is offline -> both endpoints attempted; expired one gets a 410 and
+  // is deleted, the good one receives a "Message request" push.
+  await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: peteCookie,
+    body: { type: 'text', body: 'hi quinn' }
+  });
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(countAttempts(GOOD), 1);
+  assert.equal(countAttempts(EXPIRED), 1);
+  const goodPush = pushDeliveries.find((d) => d.endpoint === GOOD);
+  assert.ok(goodPush);
+  assert.match(goodPush.payload.title, /Message request from Pete/);
+  assert.equal(goodPush.payload.body, 'hi quinn');
+  assert.match(goodPush.payload.url, new RegExp(`conv=${convId}`));
+
+  // Second message: expired endpoint was cleaned up -> no more attempts
+  await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: peteCookie,
+    body: { type: 'text', body: 'again' }
+  });
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(countAttempts(EXPIRED), 1, 'expired subscription removed after 410');
+  assert.equal(countAttempts(GOOD), 2);
+
+  // Quinn comes online (WS) -> pushes are skipped for live clients
+  const quinnEvents = [];
+  const quinnWs = new WebSocket(wsUrl, { headers: { Cookie: quinnCookie } });
+  await new Promise((r) => quinnWs.on('open', r));
+  quinnWs.on('message', (raw) => quinnEvents.push(JSON.parse(raw.toString('utf8'))));
+  await new Promise((r) => setTimeout(r, 50));
+
+  await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: peteCookie,
+    body: { type: 'text', body: 'online now' }
+  });
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(countAttempts(GOOD), 2, 'no push while recipient has a live WebSocket');
+  // The WS message:new carries the requestPending flag for styled in-page alerts
+  const lastNew = quinnEvents.filter((e) => e.type === 'message:new').pop();
+  assert.ok(lastNew);
+  assert.equal(lastNew.requestPending, true);
+
+  // Quinn disconnects -> pushes resume
+  quinnWs.close();
+  await new Promise((r) => setTimeout(r, 120));
+  await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: peteCookie,
+    body: { type: 'text', body: 'after close' }
+  });
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(countAttempts(GOOD), 3);
+
+  // Unsubscribe -> no more attempts for that endpoint
+  const unsub = await apiReq('/api/push/unsubscribe', {
+    method: 'POST',
+    cookie: quinnCookie,
+    body: { endpoint: GOOD }
+  });
+  assert.equal(unsub.res.status, 200);
+  await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: peteCookie,
+    body: { type: 'text', body: 'after unsub' }
+  });
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(countAttempts(GOOD), 3, 'unsubscribed endpoint no longer targeted');
+});
+
+test('per-chat mute: persists in summaries and silences pushes', async () => {
+  const rinaSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'rina', displayName: 'Rina', email: 'rina@example.com', password: 'Password123!' }
+  });
+  const rinaCookie = rinaSignup.cookie;
+  const rinaId = rinaSignup.data.user.id;
+
+  const samSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'sam', displayName: 'Sam', email: 'sam@example.com', password: 'Password123!' }
+  });
+  const samCookie = samSignup.cookie;
+  const samId = samSignup.data.user.id;
+
+  const tessSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'tess', displayName: 'Tess', email: 'tess@example.com', password: 'Password123!' }
+  });
+  const tessCookie = tessSignup.cookie;
+
+  const convRes = await apiReq('/api/conversations', {
+    method: 'POST',
+    cookie: rinaCookie,
+    body: { userId: samId }
+  });
+  const convId = convRes.data.conversation.id;
+  await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: rinaCookie,
+    body: { type: 'text', body: 'hello sam' }
+  });
+  const accept = await apiReq(`/api/conversations/${convId}/accept`, {
+    method: 'POST',
+    cookie: samCookie
+  });
+  assert.equal(accept.res.status, 200);
+
+  // Sam (offline) subscribes to push
+  const EP = 'https://push.example.com/sam-mute';
+  await apiReq('/api/push/subscribe', {
+    method: 'POST',
+    cookie: samCookie,
+    body: { subscription: { endpoint: EP, keys: { p256dh: 'k', auth: 'a' } } }
+  });
+  const countAttempts = (ep) => pushAttempts.filter((x) => x === ep).length;
+
+  // Unmuted + offline -> push delivered
+  await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: rinaCookie,
+    body: { type: 'text', body: 'ping' }
+  });
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(countAttempts(EP), 1);
+
+  // Sam mutes the chat
+  const mute = await apiReq(`/api/conversations/${convId}/mute`, {
+    method: 'POST',
+    cookie: samCookie,
+    body: { muted: true }
+  });
+  assert.equal(mute.res.status, 200);
+  assert.equal(mute.data.muted, true);
+
+  // Summary reflects the mute for Sam (and not for Rina)
+  const samInbox = await apiReq('/api/conversations', { cookie: samCookie });
+  const samConv = samInbox.data.conversations.find((c) => c.id === convId);
+  assert.ok(samConv);
+  assert.equal(samConv.mutedForMe, true);
+  const rinaInbox = await apiReq('/api/conversations', { cookie: rinaCookie });
+  assert.equal(rinaInbox.data.conversations.find((c) => c.id === convId).mutedForMe, false);
+
+  // Muted -> no push
+  await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: rinaCookie,
+    body: { type: 'text', body: 'while muted' }
+  });
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(countAttempts(EP), 1, 'muted chat sends no push');
+
+  // Non-participants cannot mute
+  const outsider = await apiReq(`/api/conversations/${convId}/mute`, {
+    method: 'POST',
+    cookie: tessCookie,
+    body: { muted: true }
+  });
+  assert.equal(outsider.res.status, 403);
+
+  // Unmute -> pushes resume
+  const unmute = await apiReq(`/api/conversations/${convId}/mute`, {
+    method: 'POST',
+    cookie: samCookie,
+    body: { muted: false }
+  });
+  assert.equal(unmute.res.status, 200);
+  const samInbox2 = await apiReq('/api/conversations', { cookie: samCookie });
+  assert.equal(samInbox2.data.conversations.find((c) => c.id === convId).mutedForMe, false);
+  await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: rinaCookie,
+    body: { type: 'text', body: 'after unmute' }
+  });
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(countAttempts(EP), 2, 'push resumes after unmute');
 });
