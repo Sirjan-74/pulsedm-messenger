@@ -98,10 +98,15 @@ async function createApp(options = {}) {
   // userId -> Set<WebSocket>
   const userSockets = new Map();
 
+  // Users who turned "Show online status" off are excluded from presence.
+  const presenceHidden = new Set(
+    (await db.all('SELECT id FROM users WHERE show_presence = 0')).map((r) => r.id)
+  );
+
   function getOnlineUserIds() {
     const set = new Set();
     for (const [uid, sockets] of userSockets.entries()) {
-      if (sockets.size > 0) set.add(uid);
+      if (sockets.size > 0 && !presenceHidden.has(uid)) set.add(uid);
     }
     return set;
   }
@@ -275,6 +280,7 @@ async function createApp(options = {}) {
   }
 
   async function broadcastPresence(userId, isOnline) {
+    if (presenceHidden.has(userId)) return; // opted out of presence
     const peers = await db.all(
       `SELECT DISTINCT cm2.user_id
        FROM conversation_members cm1
@@ -625,7 +631,10 @@ async function createApp(options = {}) {
     return res.json({
       user: {
         ...toPublicUser(req.user, getOnlineUserIds()),
-        email: req.user.email
+        email: req.user.email,
+        isPrivate: Boolean(req.user.is_private),
+        readReceipts: Boolean(req.user.read_receipts_enabled),
+        showPresence: Boolean(req.user.show_presence)
       }
     });
   });
@@ -643,12 +652,48 @@ async function createApp(options = {}) {
       return res.status(400).json({ error: 'Bio must be 160 characters or fewer.' });
     }
 
-    await db.run('UPDATE users SET display_name = ?, bio = ? WHERE id = ?', displayName, bio, req.user.id);
+    const sets = ['display_name = ?', 'bio = ?'];
+    const params = [displayName, bio];
+
+    const boolFields = [
+      ['isPrivate', 'is_private'],
+      ['readReceipts', 'read_receipts_enabled'],
+      ['showPresence', 'show_presence']
+    ];
+    for (const [key, column] of boolFields) {
+      if (req.body[key] !== undefined) {
+        if (typeof req.body[key] !== 'boolean') {
+          return res.status(400).json({ error: `${key} must be a boolean.` });
+        }
+        sets.push(`${column} = ?`);
+        params.push(req.body[key] ? 1 : 0);
+      }
+    }
+
+    params.push(req.user.id);
+    await db.run(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`, ...params);
     const updated = await db.get('SELECT * FROM users WHERE id = ?', req.user.id);
+
+    // Presence toggle takes effect immediately for live sessions.
+    if (req.body.showPresence !== undefined) {
+      const hidden = !req.body.showPresence;
+      const online = (userSockets.get(req.user.id)?.size || 0) > 0;
+      if (hidden && !presenceHidden.has(req.user.id)) {
+        if (online) await broadcastPresence(req.user.id, false);
+        presenceHidden.add(req.user.id);
+      } else if (!hidden && presenceHidden.has(req.user.id)) {
+        presenceHidden.delete(req.user.id);
+        if (online) await broadcastPresence(req.user.id, true);
+      }
+    }
+
     return res.json({
       user: {
         ...toPublicUser(updated, getOnlineUserIds()),
-        email: updated.email
+        email: updated.email,
+        isPrivate: Boolean(updated.is_private),
+        readReceipts: Boolean(updated.read_receipts_enabled),
+        showPresence: Boolean(updated.show_presence)
       }
     });
   }));
@@ -1028,24 +1073,50 @@ async function createApp(options = {}) {
   // --- FOLLOW SYSTEM (social layer only — DM/request rules unchanged) ---
 
   async function getSocialCounts(userId, viewerId) {
-    const followers = await db.get('SELECT COUNT(*) AS c FROM follows WHERE followee_id = ?', userId);
-    const following = await db.get('SELECT COUNT(*) AS c FROM follows WHERE follower_id = ?', userId);
+    const followers = await db.get(
+      "SELECT COUNT(*) AS c FROM follows WHERE followee_id = ? AND status = 'accepted'",
+      userId
+    );
+    const following = await db.get(
+      "SELECT COUNT(*) AS c FROM follows WHERE follower_id = ? AND status = 'accepted'",
+      userId
+    );
     const isFollowing = await db.get(
-      'SELECT 1 AS x FROM follows WHERE follower_id = ? AND followee_id = ?',
+      "SELECT 1 AS x FROM follows WHERE follower_id = ? AND followee_id = ? AND status = 'accepted'",
       viewerId,
       userId
     );
     const isFollowedBy = await db.get(
-      'SELECT 1 AS x FROM follows WHERE follower_id = ? AND followee_id = ?',
+      "SELECT 1 AS x FROM follows WHERE follower_id = ? AND followee_id = ? AND status = 'accepted'",
       userId,
       viewerId
     );
-    return {
+    const isRequested = await db.get(
+      "SELECT 1 AS x FROM follows WHERE follower_id = ? AND followee_id = ? AND status = 'pending'",
+      viewerId,
+      userId
+    );
+    const hasRequestedMe = await db.get(
+      "SELECT 1 AS x FROM follows WHERE follower_id = ? AND followee_id = ? AND status = 'pending'",
+      userId,
+      viewerId
+    );
+    const counts = {
       followersCount: Number(followers?.c || 0),
       followingCount: Number(following?.c || 0),
       isFollowing: Boolean(isFollowing),
-      isFollowedBy: Boolean(isFollowedBy)
+      isFollowedBy: Boolean(isFollowedBy),
+      isRequested: Boolean(isRequested),
+      hasRequestedMe: Boolean(hasRequestedMe)
     };
+    if (userId === viewerId) {
+      const incoming = await db.get(
+        "SELECT COUNT(*) AS c FROM follows WHERE followee_id = ? AND status = 'pending'",
+        userId
+      );
+      counts.requestsCount = Number(incoming?.c || 0);
+    }
+    return counts;
   }
 
   app.get('/api/users/:id/social', requireAuth, asyncHandler(async (req, res) => {
@@ -1061,8 +1132,49 @@ async function createApp(options = {}) {
     }
     const target = await db.get('SELECT * FROM users WHERE id = ?', targetId);
     if (!target) return res.status(404).json({ error: 'User not found.' });
+
+    const existing = await db.get(
+      'SELECT status FROM follows WHERE follower_id = ? AND followee_id = ?',
+      req.user.id,
+      targetId
+    );
+    if (existing?.status === 'accepted') {
+      return res.json({
+        ok: true,
+        following: true,
+        state: 'following',
+        ...(await getSocialCounts(targetId, req.user.id))
+      });
+    }
+    if (existing?.status === 'pending') {
+      return res.json({
+        ok: true,
+        following: false,
+        state: 'requested',
+        ...(await getSocialCounts(targetId, req.user.id))
+      });
+    }
+
+    // Private accounts: follow becomes a request the target must accept.
+    if (target.is_private) {
+      await db.run(
+        `INSERT INTO follows (follower_id, followee_id, status, created_at)
+         VALUES (?, ?, 'pending', ?) ON CONFLICT DO NOTHING`,
+        req.user.id,
+        targetId,
+        Date.now()
+      );
+      return res.json({
+        ok: true,
+        following: false,
+        state: 'requested',
+        ...(await getSocialCounts(targetId, req.user.id))
+      });
+    }
+
     const result = await db.run(
-      'INSERT INTO follows (follower_id, followee_id, created_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING',
+      `INSERT INTO follows (follower_id, followee_id, status, created_at)
+       VALUES (?, ?, 'accepted', ?) ON CONFLICT DO NOTHING`,
       req.user.id,
       targetId,
       Date.now()
@@ -1074,7 +1186,12 @@ async function createApp(options = {}) {
         follower: toPublicUser(me, getOnlineUserIds())
       });
     }
-    return res.json({ ok: true, following: true, ...(await getSocialCounts(targetId, req.user.id)) });
+    return res.json({
+      ok: true,
+      following: true,
+      state: 'following',
+      ...(await getSocialCounts(targetId, req.user.id))
+    });
   }));
 
   app.delete('/api/users/:id/follow', requireAuth, asyncHandler(async (req, res) => {
@@ -1085,7 +1202,12 @@ async function createApp(options = {}) {
     const target = await db.get('SELECT id FROM users WHERE id = ?', targetId);
     if (!target) return res.status(404).json({ error: 'User not found.' });
     await db.run('DELETE FROM follows WHERE follower_id = ? AND followee_id = ?', req.user.id, targetId);
-    return res.json({ ok: true, following: false, ...(await getSocialCounts(targetId, req.user.id)) });
+    return res.json({
+      ok: true,
+      following: false,
+      state: 'none',
+      ...(await getSocialCounts(targetId, req.user.id))
+    });
   }));
 
   async function sendFollowList(req, res, direction) {
@@ -1094,12 +1216,14 @@ async function createApp(options = {}) {
     const rows = direction === 'followers'
       ? await db.all(
           `SELECT u.* FROM follows f JOIN users u ON u.id = f.follower_id
-           WHERE f.followee_id = ? ORDER BY f.created_at DESC LIMIT 100`,
+           WHERE f.followee_id = ? AND f.status = 'accepted'
+           ORDER BY f.created_at DESC LIMIT 100`,
           target.id
         )
       : await db.all(
           `SELECT u.* FROM follows f JOIN users u ON u.id = f.followee_id
-           WHERE f.follower_id = ? ORDER BY f.created_at DESC LIMIT 100`,
+           WHERE f.follower_id = ? AND f.status = 'accepted'
+           ORDER BY f.created_at DESC LIMIT 100`,
           target.id
         );
     const onlineIds = getOnlineUserIds();
@@ -1119,6 +1243,49 @@ async function createApp(options = {}) {
 
   app.get('/api/users/:id/followers', requireAuth, asyncHandler((req, res) => sendFollowList(req, res, 'followers')));
   app.get('/api/users/:id/following', requireAuth, asyncHandler((req, res) => sendFollowList(req, res, 'following')));
+
+  // Incoming follow requests (private accounts)
+  app.get('/api/follow-requests', requireAuth, asyncHandler(async (req, res) => {
+    const rows = await db.all(
+      `SELECT u.* FROM follows f JOIN users u ON u.id = f.follower_id
+       WHERE f.followee_id = ? AND f.status = 'pending'
+       ORDER BY f.created_at DESC LIMIT 100`,
+      req.user.id
+    );
+    const onlineIds = getOnlineUserIds();
+    return res.json({ users: rows.map((r) => toPublicUser(r, onlineIds)) });
+  }));
+
+  app.post('/api/follow-requests/:id/accept', requireAuth, asyncHandler(async (req, res) => {
+    const result = await db.run(
+      `UPDATE follows SET status = 'accepted'
+       WHERE follower_id = ? AND followee_id = ? AND status = 'pending'`,
+      req.params.id,
+      req.user.id
+    );
+    if (result.changes === 0) {
+      return res.status(404).json({ error: 'Follow request not found.' });
+    }
+    const me = await db.get('SELECT * FROM users WHERE id = ?', req.user.id);
+    emitToUser(req.params.id, {
+      type: 'follow:accepted',
+      by: toPublicUser(me, getOnlineUserIds())
+    });
+    return res.json({ ok: true, ...(await getSocialCounts(req.user.id, req.user.id)) });
+  }));
+
+  app.post('/api/follow-requests/:id/decline', requireAuth, asyncHandler(async (req, res) => {
+    const result = await db.run(
+      `DELETE FROM follows
+       WHERE follower_id = ? AND followee_id = ? AND status = 'pending'`,
+      req.params.id,
+      req.user.id
+    );
+    if (result.changes === 0) {
+      return res.status(404).json({ error: 'Follow request not found.' });
+    }
+    return res.json({ ok: true });
+  }));
 
   app.get('/api/users', requireAuth, asyncHandler(async (req, res) => {
     const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
@@ -1372,7 +1539,7 @@ async function createApp(options = {}) {
       req.user.id
     );
 
-    if (readUpdate.changes > 0) {
+    if (readUpdate.changes > 0 && req.user.read_receipts_enabled !== 0) {
       await emitToConversation(conv.id, {
         type: 'message:read',
         conversationId: conv.id,
@@ -1406,6 +1573,18 @@ async function createApp(options = {}) {
       );
     }
 
+    // Read-receipts privacy: when the other side disabled receipts, their
+    // reads of my messages are never revealed back to me (DMs only).
+    if (!conv.is_group) {
+      const peerId = conv.user1_id === req.user.id ? conv.user2_id : conv.user1_id;
+      if (peerId) {
+        const peer = await db.get('SELECT read_receipts_enabled FROM users WHERE id = ?', peerId);
+        if (peer && peer.read_receipts_enabled === 0) {
+          rows = rows.map((r) => (r.sender_id === req.user.id ? { ...r, read_at: null } : r));
+        }
+      }
+    }
+
     rows.reverse();
     const formatted = [];
     for (const r of rows) {
@@ -1429,7 +1608,7 @@ async function createApp(options = {}) {
       req.user.id
     );
 
-    if (result.changes > 0) {
+    if (result.changes > 0 && req.user.read_receipts_enabled !== 0) {
       await emitToConversation(conv.id, {
         type: 'message:read',
         conversationId: conv.id,
@@ -1937,6 +2116,96 @@ async function createApp(options = {}) {
     }
 
     return res.json({ ok: true });
+  }));
+
+  // --- FORWARD MESSAGE ---
+
+  app.post('/api/messages/:id/forward', requireAuth, asyncHandler(async (req, res) => {
+    const msg = await db.get('SELECT * FROM messages WHERE id = ?', req.params.id);
+    if (!msg || msg.is_deleted) {
+      return res.status(404).json({ error: 'Message not found.' });
+    }
+    if (msg.is_vanish) {
+      return res.status(400).json({ error: 'Vanish messages cannot be forwarded.' });
+    }
+
+    const source = await db.get('SELECT * FROM conversations WHERE id = ?', msg.conversation_id);
+    if (!source || !(await isConversationParticipant(db, source, req.user.id))) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
+
+    const targetId = typeof req.body?.conversationId === 'string' ? req.body.conversationId : '';
+    const target = await db.get('SELECT * FROM conversations WHERE id = ?', targetId);
+    if (!target) return res.status(404).json({ error: 'Conversation not found.' });
+    if (!(await isConversationParticipant(db, target, req.user.id))) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
+    if (!target.is_group && target.request_state !== REQUEST_NONE && target.created_by !== req.user.id) {
+      return res.status(400).json({ error: 'Cannot forward into a pending message request.' });
+    }
+    if (!target.is_group) {
+      const otherId = target.user1_id === req.user.id ? target.user2_id : target.user1_id;
+      if (otherId && (await getBlockState(db, req.user.id, otherId)).anyBlocked) {
+        return res.status(403).json({ error: 'Cannot message a blocked user.' });
+      }
+    }
+
+    // Copy the media row into the target conversation (same stored file).
+    let mediaId = null;
+    if (msg.media_id) {
+      const srcMedia = await db.get('SELECT id FROM media_files WHERE id = ?', msg.media_id);
+      if (srcMedia) {
+        mediaId = crypto.randomUUID();
+        await db.run(
+          `INSERT INTO media_files
+             (id, uploader_id, conversation_id, kind, mime_type, stored_name,
+              original_name, size_bytes, duration_ms, data, created_at)
+           SELECT ?, ?, ?, kind, mime_type, stored_name,
+              original_name, size_bytes, duration_ms, data, ?
+           FROM media_files WHERE id = ?`,
+          mediaId,
+          req.user.id,
+          target.id,
+          Date.now(),
+          msg.media_id
+        );
+      }
+    }
+
+    const newMsgId = crypto.randomUUID();
+    const now = Date.now();
+    await db.run(
+      `INSERT INTO messages
+         (id, conversation_id, sender_id, type, body, media_id, reactions_json,
+          is_deleted, is_vanish, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, '{}', 0, 0, ?)`,
+      newMsgId,
+      target.id,
+      req.user.id,
+      msg.type,
+      msg.body,
+      mediaId,
+      now
+    );
+    await db.run('UPDATE conversations SET updated_at = ? WHERE id = ?', now, target.id);
+    // A new message revokes other members' "delete chat for me" hiding.
+    await db.run(
+      'UPDATE conversation_members SET hidden = 0 WHERE conversation_id = ? AND user_id != ?',
+      target.id,
+      req.user.id
+    );
+
+    const row = await db.get('SELECT * FROM messages WHERE id = ?', newMsgId);
+    const formatted = await formatMessageRow(db, row);
+    const requestPending = !target.is_group && target.request_state === REQUEST_PENDING;
+    await emitToConversation(target.id, {
+      type: 'message:new',
+      message: formatted,
+      requestPending
+    });
+    pushMessageNotification(target, formatted, requestPending).catch(() => {});
+
+    return res.status(201).json({ message: formatted });
   }));
 
   // --- AUTHENTICATED MEDIA STREAMING (with HTTP Range support for audio scrubbing) ---

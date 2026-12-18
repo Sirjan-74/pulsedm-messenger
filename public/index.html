@@ -432,11 +432,15 @@
                   </div>
                 </div>
 
-                <div id="info-follow-section" class="info-section hidden">
-                  <p id="follow-badge" class="follow-badge hidden">Follows you</p>
-                  <p id="follow-counts" class="muted-hint"></p>
-                  <button id="follow-toggle-btn" class="btn-primary btn-sm" style="width:100%" type="button">Follow</button>
-                </div>
+        <div id="info-follow-section" class="info-section hidden">
+          <p id="follow-badge" class="follow-badge hidden">Follows you</p>
+          <p id="follow-counts" class="muted-hint"></p>
+          <button id="follow-toggle-btn" class="btn-primary btn-sm" style="width:100%" type="button">Follow</button>
+          <div id="follow-request-actions" class="follow-request-actions hidden">
+            <button id="follow-accept-btn" class="btn-primary btn-sm" type="button">✓ Accept</button>
+            <button id="follow-decline-btn" class="btn-secondary btn-sm" type="button">Decline</button>
+          </div>
+        </div>
 
                 <div id="info-block-section" class="info-section hidden">
                   <button id="block-toggle-btn" class="btn-danger" style="width:100%" type="button">Block User</button>
@@ -511,6 +515,7 @@
           <div class="follow-tabs">
             <button id="follow-tab-followers" class="follow-tab active" type="button">Followers</button>
             <button id="follow-tab-following" class="follow-tab" type="button">Following</button>
+            <button id="follow-tab-requests" class="follow-tab" type="button">Requests</button>
           </div>
           <div id="follow-list" class="info-members-list"></div>
         </div>
@@ -540,6 +545,9 @@
             <button id="profile-following-btn" class="stat-chip" type="button">
               <strong id="profile-following-count">0</strong> Following
             </button>
+            <button id="profile-requests-btn" class="stat-chip hidden" type="button">
+              <strong id="profile-requests-count">0</strong> Requests
+            </button>
           </div>
 
           <form id="profile-form" class="modal-form">
@@ -553,6 +561,24 @@
             </label>
             <button class="btn-primary btn-sm" type="submit">Save Profile</button>
           </form>
+
+          <hr class="divider" />
+
+          <div class="privacy-form">
+            <h4>Privacy</h4>
+            <label class="privacy-toggle" for="privacy-private-cb">
+              <input type="checkbox" id="privacy-private-cb" />
+              <span>🔒 Private account — new followers must approve your request</span>
+            </label>
+            <label class="privacy-toggle" for="privacy-receipts-cb">
+              <input type="checkbox" id="privacy-receipts-cb" />
+              <span>📕 Send read receipts (“Seen”)</span>
+            </label>
+            <label class="privacy-toggle" for="privacy-presence-cb">
+              <input type="checkbox" id="privacy-presence-cb" />
+              <span>🟢 Show online status &amp; last seen</span>
+            </label>
+          </div>
 
           <hr class="divider" />
 
@@ -634,6 +660,19 @@
       <button id="lightbox-close" class="lightbox-close" type="button" aria-label="Close">&times;</button>
       <img id="lightbox-img" alt="Full preview" />
       <p id="lightbox-caption" class="lightbox-caption"></p>
+    </div>
+
+    <!-- FORWARD MESSAGE PICKER -->
+    <div id="forward-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card modal-follows">
+        <div class="modal-header">
+          <h3>Forward message</h3>
+          <button id="close-forward-modal" class="icon-btn" type="button">&times;</button>
+        </div>
+        <div class="modal-body">
+          <div id="forward-list" class="info-members-list"></div>
+        </div>
+      </div>
     </div>
 
     <!-- TOAST -->

@@ -1719,3 +1719,377 @@ test('follower/following lists are accurate and viewer-aware', async () => {
   });
   assert.equal(ghostList.res.status, 404);
 });
+
+test('private accounts: follow requests must be accepted or declined', async () => {
+  const veraSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'vera', displayName: 'Vera', email: 'vera@example.com', password: 'Password123!' }
+  });
+  const veraCookie = veraSignup.cookie;
+  const veraId = veraSignup.data.user.id;
+
+  const waltSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'walt', displayName: 'Walt', email: 'walt@example.com', password: 'Password123!' }
+  });
+  const waltCookie = waltSignup.cookie;
+  const waltId = waltSignup.data.user.id;
+
+  const yuriSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'yuri', displayName: 'Yuri', email: 'yuri@example.com', password: 'Password123!' }
+  });
+  const yuriCookie = yuriSignup.cookie;
+  const yuriId = yuriSignup.data.user.id;
+
+  // Vera flips her account to private (partial PATCH must not clobber name/bio)
+  const priv = await apiReq('/api/profile', {
+    method: 'PATCH',
+    cookie: veraCookie,
+    body: { isPrivate: true }
+  });
+  assert.equal(priv.res.status, 200);
+  assert.equal(priv.data.user.isPrivate, true);
+  assert.equal(priv.data.user.displayName, 'Vera', 'other profile fields untouched');
+
+  // Walt listens for the accept notification
+  const waltEvents = [];
+  const waltWs = new WebSocket(wsUrl, { headers: { Cookie: waltCookie } });
+  await new Promise((r) => waltWs.on('open', r));
+  waltWs.on('message', (raw) => waltEvents.push(JSON.parse(raw.toString('utf8'))));
+  await new Promise((r) => setTimeout(r, 50));
+
+  // Following a private account creates a REQUEST, not a follow
+  const req1 = await apiReq(`/api/users/${veraId}/follow`, { method: 'POST', cookie: waltCookie });
+  assert.equal(req1.res.status, 200);
+  assert.equal(req1.data.state, 'requested');
+  assert.equal(req1.data.following, false);
+  assert.equal(req1.data.followersCount, 0, 'pending requests do not count as followers');
+
+  // Idempotent: no duplicate rows
+  const req2 = await apiReq(`/api/users/${veraId}/follow`, { method: 'POST', cookie: waltCookie });
+  assert.equal(req2.data.state, 'requested');
+  const waltSocial = await apiReq(`/api/users/${veraId}/social`, { cookie: waltCookie });
+  assert.equal(waltSocial.data.isRequested, true);
+  assert.equal(waltSocial.data.isFollowing, false);
+
+  // Vera sees the incoming request; others do not
+  const veraRequests = await apiReq('/api/follow-requests', { cookie: veraCookie });
+  assert.equal(veraRequests.data.users.length, 1);
+  assert.equal(veraRequests.data.users[0].username, 'walt');
+  const yuriRequests = await apiReq('/api/follow-requests', { cookie: yuriCookie });
+  assert.equal(yuriRequests.data.users.length, 0, 'requests are private to the owner');
+  const veraOwnSocial = await apiReq(`/api/users/${veraId}/social`, { cookie: veraCookie });
+  assert.equal(veraOwnSocial.data.requestsCount, 1);
+
+  // A stranger cannot accept someone else's request
+  const badAccept = await apiReq(`/api/follow-requests/${waltId}/accept`, {
+    method: 'POST',
+    cookie: yuriCookie
+  });
+  assert.equal(badAccept.res.status, 404);
+
+  // Vera accepts -> counts flip, Walt gets the live confirmation
+  const accept = await apiReq(`/api/follow-requests/${waltId}/accept`, {
+    method: 'POST',
+    cookie: veraCookie
+  });
+  assert.equal(accept.res.status, 200);
+  assert.equal(accept.data.followersCount, 1);
+  assert.equal(accept.data.requestsCount, 0);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(
+    waltEvents.some((e) => e.type === 'follow:accepted' && e.by?.id === veraId),
+    'requester receives follow:accepted'
+  );
+  const waltAfter = await apiReq(`/api/users/${veraId}/social`, { cookie: waltCookie });
+  assert.equal(waltAfter.data.isFollowing, true, 'accepted follow counts');
+  const veraRequests2 = await apiReq('/api/follow-requests', { cookie: veraCookie });
+  assert.equal(veraRequests2.data.users.length, 0);
+
+  // Decline: Yuri requests, Vera declines — nothing counts, re-request allowed
+  await apiReq(`/api/users/${veraId}/follow`, { method: 'POST', cookie: yuriCookie });
+  const decline = await apiReq(`/api/follow-requests/${yuriId}/decline`, {
+    method: 'POST',
+    cookie: veraCookie
+  });
+  assert.equal(decline.res.status, 200);
+  const yuriSocial = await apiReq(`/api/users/${veraId}/social`, { cookie: yuriCookie });
+  assert.equal(yuriSocial.data.isRequested, false, 'declined request cleared');
+  assert.equal(yuriSocial.data.isFollowing, false, 'Yuri is not a follower');
+  const veraAfterDecline = await apiReq(`/api/users/${veraId}/social`, { cookie: veraCookie });
+  assert.equal(veraAfterDecline.data.followersCount, 1, 'only Walt remains');
+
+  // Declined user can request again, then cancel
+  const reReq = await apiReq(`/api/users/${veraId}/follow`, { method: 'POST', cookie: yuriCookie });
+  assert.equal(reReq.data.state, 'requested');
+  const cancel = await apiReq(`/api/users/${veraId}/follow`, { method: 'DELETE', cookie: yuriCookie });
+  assert.equal(cancel.data.state, 'none');
+
+  // Public accounts still follow instantly (Vera follows Walt — Walt is public)
+  const instant = await apiReq(`/api/users/${waltId}/follow`, { method: 'POST', cookie: veraCookie });
+  assert.equal(instant.data.state, 'following');
+  assert.equal(instant.data.following, true);
+
+  waltWs.close();
+});
+
+test('privacy toggles: read receipts suppression and hidden presence', async () => {
+  const ritaSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'rita', displayName: 'Rita', email: 'rita@example.com', password: 'Password123!' }
+  });
+  const ritaCookie = ritaSignup.cookie;
+
+  const noahSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'noah', displayName: 'Noah', email: 'noah@example.com', password: 'Password123!' }
+  });
+  const noahCookie = noahSignup.cookie;
+  const noahId = noahSignup.data.user.id;
+
+  const piaSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'pia', displayName: 'Pia', email: 'pia@example.com', password: 'Password123!' }
+  });
+  const piaCookie = piaSignup.cookie;
+  const piaId = piaSignup.data.user.id;
+
+  // Rita <-> Noah DM
+  const dm = await apiReq('/api/conversations', {
+    method: 'POST',
+    cookie: ritaCookie,
+    body: { userId: noahId }
+  });
+  const convId = dm.data.conversation.id;
+  await apiReq(`/api/conversations/${convId}/accept`, { method: 'POST', cookie: noahCookie });
+
+  // Noah watches for read receipts
+  const noahEvents = [];
+  const noahWs = new WebSocket(wsUrl, { headers: { Cookie: noahCookie } });
+  await new Promise((r) => noahWs.on('open', r));
+  noahWs.on('message', (raw) => noahEvents.push(JSON.parse(raw.toString('utf8'))));
+  await new Promise((r) => setTimeout(r, 50));
+
+  // Control: receipts ON -> read event fires and readAt is visible to Noah
+  await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: noahCookie,
+    body: { type: 'text', body: 'msg one' }
+  });
+  await apiReq(`/api/conversations/${convId}/read`, { method: 'POST', cookie: ritaCookie });
+  await new Promise((r) => setTimeout(r, 80));
+  const readsBefore = noahEvents.filter((e) => e.type === 'message:read').length;
+  assert.equal(readsBefore, 1, 'receipts-on read is broadcast');
+  const noahView1 = await apiReq(`/api/conversations/${convId}/messages`, { cookie: noahCookie });
+  const m1 = noahView1.data.messages.find((m) => m.body === 'msg one');
+  assert.ok(m1.readAt, 'readAt visible while receipts are on');
+
+  // Rita turns receipts off
+  const off = await apiReq('/api/profile', {
+    method: 'PATCH',
+    cookie: ritaCookie,
+    body: { readReceipts: false }
+  });
+  assert.equal(off.data.user.readReceipts, false);
+
+  // Receipts OFF -> read is stored (unread badge works) but never broadcast,
+  // and Noah's fetch never reveals readAt — not even for the earlier message.
+  await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: noahCookie,
+    body: { type: 'text', body: 'msg two' }
+  });
+  await apiReq(`/api/conversations/${convId}/read`, { method: 'POST', cookie: ritaCookie });
+  await new Promise((r) => setTimeout(r, 80));
+  const readsAfter = noahEvents.filter((e) => e.type === 'message:read').length;
+  assert.equal(readsAfter, 1, 'no new read event once receipts are off');
+  const noahView2 = await apiReq(`/api/conversations/${convId}/messages`, { cookie: noahCookie });
+  assert.ok(noahView2.data.messages.every((m) => !m.readAt), 'readAt hidden from sender');
+
+  // Presence: Pia is online and visible...
+  const piaWs = new WebSocket(wsUrl, { headers: { Cookie: piaCookie } });
+  await new Promise((r) => piaWs.on('open', r));
+  await new Promise((r) => setTimeout(r, 50));
+  const searchOn = await apiReq('/api/users?q=pia', { cookie: noahCookie });
+  const piaBefore = searchOn.data.users.find((u) => u.id === piaId);
+  assert.equal(piaBefore.isOnline, true);
+
+  // ...then hides her presence: offline to everyone, lastSeenAt stripped
+  const hide = await apiReq('/api/profile', {
+    method: 'PATCH',
+    cookie: piaCookie,
+    body: { showPresence: false }
+  });
+  assert.equal(hide.data.user.showPresence, false);
+  const searchOff = await apiReq('/api/users?q=pia', { cookie: noahCookie });
+  const piaAfter = searchOff.data.users.find((u) => u.id === piaId);
+  assert.equal(piaAfter.isOnline, false, 'hidden user never reads online');
+  assert.equal(piaAfter.lastSeenAt, null, 'last seen stripped from payloads');
+  assert.equal(piaAfter.showPresence, false);
+
+  // A normal online user still reads as online (control)
+  const searchNoah = await apiReq('/api/users?q=noah', { cookie: ritaCookie });
+  const noahRow = searchNoah.data.users.find((u) => u.id === noahId);
+  assert.equal(noahRow.isOnline, true, 'other users unaffected');
+
+  piaWs.close();
+  noahWs.close();
+});
+
+test('forward messages to another chat with media copy and guards', async () => {
+  const fionaSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'fiona', displayName: 'Fiona', email: 'fiona@example.com', password: 'Password123!' }
+  });
+  const fionaCookie = fionaSignup.cookie;
+
+  const garySignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'gary', displayName: 'Gary', email: 'gary@example.com', password: 'Password123!' }
+  });
+  const garyCookie = garySignup.cookie;
+  const garyId = garySignup.data.user.id;
+
+  const hanaSignup = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'hana', displayName: 'Hana', email: 'hana@example.com', password: 'Password123!' }
+  });
+  const hanaCookie = hanaSignup.cookie;
+  const hanaId = hanaSignup.data.user.id;
+
+  // Source: Fiona <-> Gary. Target: Fiona <-> Hana.
+  const src = await apiReq('/api/conversations', {
+    method: 'POST',
+    cookie: fionaCookie,
+    body: { userId: garyId }
+  });
+  const srcId = src.data.conversation.id;
+  await apiReq(`/api/conversations/${srcId}/messages`, {
+    method: 'POST',
+    cookie: fionaCookie,
+    body: { type: 'text', body: 'forward this text' }
+  });
+  await apiReq(`/api/conversations/${srcId}/accept`, { method: 'POST', cookie: garyCookie });
+
+  const dst = await apiReq('/api/conversations', {
+    method: 'POST',
+    cookie: fionaCookie,
+    body: { userId: hanaId }
+  });
+  const dstId = dst.data.conversation.id;
+  await apiReq(`/api/conversations/${dstId}/messages`, {
+    method: 'POST',
+    cookie: fionaCookie,
+    body: { type: 'text', body: 'seed' }
+  });
+  await apiReq(`/api/conversations/${dstId}/accept`, { method: 'POST', cookie: hanaCookie });
+
+  // Hana listens in the target chat
+  const hanaEvents = [];
+  const hanaWs = new WebSocket(wsUrl, { headers: { Cookie: hanaCookie } });
+  await new Promise((r) => hanaWs.on('open', r));
+  hanaWs.on('message', (raw) => hanaEvents.push(JSON.parse(raw.toString('utf8'))));
+  await new Promise((r) => setTimeout(r, 50));
+
+  const srcMsgs = await apiReq(`/api/conversations/${srcId}/messages`, { cookie: fionaCookie });
+  const original = srcMsgs.data.messages.find((m) => m.body === 'forward this text');
+
+  // A non-participant of the source cannot forward it
+  const hanaViewSrc = await apiReq(`/api/conversations/${srcId}/messages`, { cookie: hanaCookie });
+  assert.equal(hanaViewSrc.res.status, 403, 'source is participant-gated');
+
+  // Forward text into Fiona <-> Hana
+  const fwd = await apiReq(`/api/messages/${original.id}/forward`, {
+    method: 'POST',
+    cookie: fionaCookie,
+    body: { conversationId: dstId }
+  });
+  assert.equal(fwd.res.status, 201);
+  assert.equal(fwd.data.message.body, 'forward this text');
+  assert.equal(fwd.data.message.senderId, fionaSignup.data.user.id);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(
+    hanaEvents.some((e) => e.type === 'message:new' && e.message?.body === 'forward this text'),
+    'target chat members receive the forwarded message'
+  );
+  const dstMsgs = await apiReq(`/api/conversations/${dstId}/messages`, { cookie: hanaCookie });
+  assert.ok(dstMsgs.data.messages.some((m) => m.body === 'forward this text'));
+
+  // Media forward copies the media row into the target conversation
+  const imgForm = new FormData();
+  imgForm.append('type', 'image');
+  imgForm.append('file', new Blob([makeMinimalPngBuffer()], { type: 'image/png' }), 'shot.png');
+  const imgRes = await apiReq(`/api/conversations/${srcId}/messages`, {
+    method: 'POST',
+    cookie: fionaCookie,
+    body: imgForm
+  });
+  assert.equal(imgRes.res.status, 201);
+  const srcImgId = imgRes.data.message.id;
+  const fwdImg = await apiReq(`/api/messages/${srcImgId}/forward`, {
+    method: 'POST',
+    cookie: fionaCookie,
+    body: { conversationId: dstId }
+  });
+  assert.equal(fwdImg.res.status, 201);
+  assert.ok(fwdImg.data.message.media, 'forwarded media attached');
+  const mediaGet = await apiReq(fwdImg.data.message.media.url, { cookie: hanaCookie });
+  assert.equal(mediaGet.res.status, 200, 'target member can fetch the copied media');
+
+  // Vanish messages refuse to forward
+  await apiReq(`/api/conversations/${srcId}/vanish`, {
+    method: 'POST',
+    cookie: fionaCookie,
+    body: { enabled: true }
+  });
+  const vanishMsg = await apiReq(`/api/conversations/${srcId}/messages`, {
+    method: 'POST',
+    cookie: fionaCookie,
+    body: { type: 'text', body: 'poof' }
+  });
+  const vanishFwd = await apiReq(`/api/messages/${vanishMsg.data.message.id}/forward`, {
+    method: 'POST',
+    cookie: fionaCookie,
+    body: { conversationId: dstId }
+  });
+  assert.equal(vanishFwd.res.status, 400);
+  await apiReq(`/api/conversations/${srcId}/vanish`, {
+    method: 'POST',
+    cookie: fionaCookie,
+    body: { enabled: false }
+  });
+
+  // Forwarding into a pending request you received is refused.
+  // (Fresh pair — Hana <-> Gary has no conversation yet.)
+  const pending = await apiReq('/api/conversations', {
+    method: 'POST',
+    cookie: hanaCookie,
+    body: { userId: garyId }
+  });
+  const pendingId = pending.data.conversation.id;
+  assert.notEqual(pendingId, dstId, 'must be a brand-new pending conversation');
+  await apiReq(`/api/conversations/${pendingId}/messages`, {
+    method: 'POST',
+    cookie: hanaCookie,
+    body: { type: 'text', body: 'hi gary' }
+  });
+  // Gary is the recipient of this pending request -> cannot push forwards in
+  const intoPending = await apiReq(`/api/messages/${original.id}/forward`, {
+    method: 'POST',
+    cookie: garyCookie,
+    body: { conversationId: pendingId }
+  });
+  assert.equal(intoPending.res.status, 400);
+
+  // Unsent messages cannot be forwarded
+  await apiReq(`/api/messages/${original.id}`, { method: 'DELETE', cookie: fionaCookie });
+  const fwdDeleted = await apiReq(`/api/messages/${original.id}/forward`, {
+    method: 'POST',
+    cookie: fionaCookie,
+    body: { conversationId: dstId }
+  });
+  assert.equal(fwdDeleted.res.status, 404);
+
+  hanaWs.close();
+});
