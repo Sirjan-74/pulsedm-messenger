@@ -216,6 +216,20 @@ async function createDatabase({ dbPath, databaseUrl } = {}) {
       created_at BIGINT NOT NULL,
       PRIMARY KEY (blocker_id, blocked_id)
     );
+
+    CREATE TABLE IF NOT EXISTS pending_registrations (
+      id TEXT PRIMARY KEY,
+      username TEXT UNIQUE NOT NULL,
+      email TEXT UNIQUE NOT NULL,
+      display_name TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      avatar_color TEXT NOT NULL,
+      otp_hash TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      otp_expires_at BIGINT NOT NULL,
+      last_sent_at BIGINT NOT NULL,
+      created_at BIGINT NOT NULL
+    );
   `);
 
   if (!usePg) {

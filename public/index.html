@@ -75,6 +75,25 @@
           <button id="signup-submit" class="btn-primary" type="submit">Create Secure Account</button>
         </form>
 
+        <!-- Email OTP verification (shown only when the server requires it) -->
+        <div id="otp-section" class="auth-form hidden">
+          <p class="otp-title">Verify your email</p>
+          <p class="muted-hint">
+            Enter the 6-digit code we sent to <strong id="otp-email-label"></strong>.
+            Your account is created once the code is confirmed.
+          </p>
+          <label class="field">
+            <span>Verification code</span>
+            <input id="otp-code" type="text" inputmode="numeric" autocomplete="one-time-code"
+              maxlength="6" placeholder="123456" />
+          </label>
+          <div class="otp-actions">
+            <button id="otp-verify-btn" class="btn-primary" type="button">Verify &amp; Create Account</button>
+            <button id="otp-resend-btn" class="btn-secondary" type="button">Resend code</button>
+          </div>
+          <button id="otp-back-btn" class="link-btn" type="button">← Use a different email</button>
+        </div>
+
         <div class="auth-security-note">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
             <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
