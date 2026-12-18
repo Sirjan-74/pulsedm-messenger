@@ -105,6 +105,22 @@ export const api = {
       method: 'DELETE',
       body: JSON.stringify({ password })
     }),
+  toggleMute: (conversationId, muted) =>
+    request(`/api/conversations/${encodeURIComponent(conversationId)}/mute`, {
+      method: 'POST',
+      body: JSON.stringify({ muted })
+    }),
+  getPushPublicKey: () => request('/api/push/public-key'),
+  pushSubscribe: (subscription) =>
+    request('/api/push/subscribe', {
+      method: 'POST',
+      body: JSON.stringify({ subscription })
+    }),
+  pushUnsubscribe: (endpoint) =>
+    request('/api/push/unsubscribe', {
+      method: 'POST',
+      body: JSON.stringify({ endpoint })
+    }),
   getBlockedUsers: () => request('/api/blocks'),
   blockUser: (userId) => request(`/api/users/${encodeURIComponent(userId)}/block`, { method: 'POST' }),
   unblockUser: (userId) => request(`/api/users/${encodeURIComponent(userId)}/block`, { method: 'DELETE' }),

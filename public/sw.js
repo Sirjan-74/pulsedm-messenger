@@ -16,6 +16,43 @@ self.addEventListener('install', (event) => {
   self.skipWaiting();
 });
 
+// --- WEB PUSH ---
+// Shown even when the app tab is closed (VAPID-signed push from the server).
+self.addEventListener('push', (event) => {
+  let data = {};
+  try {
+    data = event.data ? event.data.json() : {};
+  } catch {
+    data = { title: 'PulseDM', body: 'You have a new message' };
+  }
+  event.waitUntil(
+    self.registration.showNotification(data.title || 'PulseDM', {
+      body: data.body || 'You have a new message',
+      tag: data.tag || 'pulsedm',
+      icon: '/icon.svg',
+      badge: '/icon.svg',
+      renotify: true,
+      data: { url: data.url || '/' }
+    })
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const url = (event.notification.data && event.notification.data.url) || '/';
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
+      for (const client of list) {
+        if ('focus' in client) {
+          client.postMessage({ type: 'open-conversation', url });
+          return client.focus();
+        }
+      }
+      return self.clients.openWindow(url);
+    })
+  );
+});
+
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>

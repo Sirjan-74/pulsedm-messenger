@@ -25,7 +25,11 @@ const state = {
   recInterval: null,
   recBars: [],
   infoDrawerOpen: false,
-  notificationsEnabled: localStorage.getItem('instadm_notif') !== 'off',
+  // Split notification toggles (migrates the old single 'instadm_notif' key)
+  soundEnabled: localStorage.getItem('instadm_sound') !== null
+    ? localStorage.getItem('instadm_sound') === 'on'
+    : localStorage.getItem('instadm_notif') !== 'off',
+  desktopEnabled: localStorage.getItem('instadm_desktop') !== 'off',
   theme: localStorage.getItem('instadm_theme') || 'dark'
 };
 
@@ -168,9 +172,12 @@ function enterApp(user) {
   loadNotes();
   loadConversations();
   loadRequests();
+  if (state.desktopEnabled) syncPushSubscription();
 }
 
 function exitToAuth() {
+  // Stop receiving pushes for this browser after logout.
+  unsubscribePush().catch(() => {});
   state.user = null;
   state.notes = [];
   state.conversations = [];
@@ -246,7 +253,7 @@ async function handleWsEvent(ev) {
       }
     }
     if (msg.senderId !== state.user.id && (document.hidden || state.activeConvId !== msg.conversationId)) {
-      notifyIncomingMessage(msg);
+      notifyIncomingMessage(msg, Boolean(ev.requestPending));
     }
     loadConversations();
   } else if (ev.type === 'message:reaction') {
@@ -363,8 +370,29 @@ async function handleWsEvent(ev) {
       }
     }
     loadConversations();
+  } else if (ev.type === 'call:invite') {
+    // Ring sound + desktop notification for incoming calls (even when the
+    // tab is in the background — the WebRTC overlay handles the visible case).
+    if (state.soundEnabled) playNotificationChime();
+    if (
+      state.desktopEnabled &&
+      document.hidden &&
+      'Notification' in window &&
+      Notification.permission === 'granted'
+    ) {
+      new Notification(`📞 Incoming ${ev.callType === 'video' ? 'video' : 'audio'} call`, {
+        body: `${ev.fromUser?.displayName || 'Someone'} is calling you`,
+        tag: `call-${ev.conversationId}`
+      });
+    }
+    callManager.handleSignal(ev);
   } else if (ev.type && ev.type.startsWith('call:')) {
     callManager.handleSignal(ev);
+  } else if (ev.type === 'conversation:muted') {
+    const conv = findConv(ev.conversationId);
+    if (conv) conv.mutedForMe = Boolean(ev.muted);
+    if (state.infoDrawerOpen && state.activeConvId === ev.conversationId) updateMuteButton(conv);
+    renderConversationList();
   } else if (ev.type === 'presence') {
     for (const c of state.conversations) {
       if (c.otherUser && c.otherUser.id === ev.userId) {
@@ -785,6 +813,15 @@ function renderConversationList() {
       tag.title = 'Waiting for them to accept your message request';
       tag.textContent = 'Pending';
       bottom.appendChild(tag);
+    }
+
+    // Per-chat mute indicator
+    if (conv.mutedForMe) {
+      const muteTag = document.createElement('span');
+      muteTag.className = 'mute-tag';
+      muteTag.title = 'Notifications muted for this chat';
+      muteTag.textContent = '🔕';
+      bottom.appendChild(muteTag);
     }
 
     if (conv.unreadCount > 0) {
@@ -1584,7 +1621,7 @@ function openLightbox(url, caption) {
 }
 
 function playNotificationChime() {
-  if (!state.notificationsEnabled) return;
+  if (!state.soundEnabled) return;
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
@@ -1606,20 +1643,91 @@ function playNotificationChime() {
   }
 }
 
-function notifyIncomingMessage(msg) {
-  playNotificationChime();
-  if (!state.notificationsEnabled || !document.hidden) return;
+function notifyIncomingMessage(msg, requestPending = false) {
+  const conv = findConv(msg.conversationId);
+  if (conv?.mutedForMe) return; // per-chat mute silences sound + desktop alerts
+  if (state.soundEnabled) playNotificationChime();
+  if (!state.desktopEnabled || !document.hidden) return;
   if ('Notification' in window && Notification.permission === 'granted') {
-    const title = msg.sender?.displayName || 'New message';
-    new Notification(title, { body: previewText(msg) });
+    const title = requestPending
+      ? `📩 Message request from ${msg.sender?.displayName || 'someone'}`
+      : (msg.sender?.displayName || 'New message');
+    new Notification(title, { body: previewText(msg), tag: `dm-${msg.conversationId}` });
   }
 }
 
 function updateNotifButtonUI() {
   const btn = el('notif-toggle-btn');
   if (!btn) return;
-  btn.classList.toggle('notif-on', state.notificationsEnabled);
-  btn.title = state.notificationsEnabled ? 'Alerts On (click to mute)' : 'Alerts Muted (click to enable)';
+  const anyOn = state.soundEnabled || state.desktopEnabled;
+  btn.classList.toggle('notif-on', anyOn);
+  const perm = 'Notification' in window ? Notification.permission : 'unsupported';
+  const denied = state.desktopEnabled && perm === 'denied';
+  const needsPermission = state.desktopEnabled && perm === 'default';
+  el('notif-denied-dot').classList.toggle('hidden', !denied);
+  el('notif-perm-hint').classList.toggle('hidden', !denied);
+  el('notif-perm-btn').classList.toggle('hidden', !needsPermission);
+  el('notif-sound-cb').checked = state.soundEnabled;
+  el('notif-desktop-cb').checked = state.desktopEnabled;
+  btn.title = anyOn
+    ? 'Notification settings'
+    : 'Notifications are off — click to configure';
+}
+
+function updateMuteButton(conv) {
+  const btn = el('mute-chat-btn');
+  if (!btn) return;
+  const muted = Boolean(conv?.mutedForMe);
+  btn.textContent = muted ? '🔔 Unmute notifications' : '🔕 Mute notifications';
+}
+
+// --- WEB PUSH SUBSCRIPTIONS ---
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const raw = atob(base64);
+  const output = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i += 1) output[i] = raw.charCodeAt(i);
+  return output;
+}
+
+async function syncPushSubscription() {
+  if (!state.desktopEnabled || !state.user) return null;
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) return null;
+  if (!('Notification' in window) || Notification.permission !== 'granted') return null;
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const existing = await reg.pushManager.getSubscription();
+    if (existing) {
+      // Re-assigns the endpoint to the signed-in user (handles account switches).
+      await api.pushSubscribe(existing.toJSON()).catch(() => {});
+      return existing;
+    }
+    const { publicKey } = await api.getPushPublicKey();
+    const sub = await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(publicKey)
+    });
+    await api.pushSubscribe(sub.toJSON());
+    return sub;
+  } catch {
+    return null;
+  }
+}
+
+async function unsubscribePush() {
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+  try {
+    const reg = await navigator.serviceWorker.getRegistration();
+    const sub = reg ? await reg.pushManager.getSubscription() : null;
+    if (sub) {
+      await api.pushUnsubscribe(sub.endpoint).catch(() => {});
+      await sub.unsubscribe().catch(() => {});
+    }
+  } catch {
+    // ignore
+  }
 }
 
 function toggleInfoDrawer(forceState = null) {
@@ -1661,6 +1769,8 @@ function populateInfoDrawer(conv) {
   } else {
     membersSec.classList.add('hidden');
   }
+
+  updateMuteButton(conv);
 
   const blockSec = el('info-block-section');
   const blockBtn = el('block-toggle-btn');
@@ -1811,6 +1921,20 @@ function init() {
   // PWA Service Worker & Install prompt
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js').catch(() => {});
+    // A notification click in the SW tells an already-open window which chat
+    // to open.
+    navigator.serviceWorker.addEventListener('message', (event) => {
+      const data = event.data || {};
+      if (data.type === 'open-conversation' && data.url && state.user) {
+        try {
+          const u = new URL(data.url, location.origin);
+          const convId = u.searchParams.get('conv');
+          if (convId) openConversation(convId);
+        } catch {
+          // ignore malformed urls
+        }
+      }
+    });
   }
   let deferredInstallPrompt = null;
   window.addEventListener('beforeinstallprompt', (e) => {
@@ -1905,14 +2029,38 @@ function init() {
   });
 
   // Top sidebar actions
-  el('notif-toggle-btn').addEventListener('click', async () => {
-    state.notificationsEnabled = !state.notificationsEnabled;
-    localStorage.setItem('instadm_notif', state.notificationsEnabled ? 'on' : 'off');
+  // Notification settings popover (sound vs desktop, permission handling)
+  const notifPopover = el('notif-popover');
+  el('notif-toggle-btn').addEventListener('click', (e) => {
+    e.stopPropagation();
     updateNotifButtonUI();
-    if (state.notificationsEnabled && 'Notification' in window && Notification.permission === 'default') {
-      await Notification.requestPermission().catch(() => {});
+    notifPopover.classList.toggle('hidden');
+  });
+  el('notif-sound-cb').addEventListener('change', (e) => {
+    state.soundEnabled = e.target.checked;
+    localStorage.setItem('instadm_sound', state.soundEnabled ? 'on' : 'off');
+    updateNotifButtonUI();
+    if (state.soundEnabled) playNotificationChime();
+  });
+  el('notif-desktop-cb').addEventListener('change', async (e) => {
+    state.desktopEnabled = e.target.checked;
+    localStorage.setItem('instadm_desktop', state.desktopEnabled ? 'on' : 'off');
+    if (state.desktopEnabled) {
+      if ('Notification' in window && Notification.permission === 'default') {
+        await Notification.requestPermission().catch(() => {});
+      }
+      await syncPushSubscription();
+    } else {
+      await unsubscribePush();
     }
-    showToast(state.notificationsEnabled ? 'Message alerts enabled.' : 'Message alerts muted.');
+    updateNotifButtonUI();
+    showToast(state.desktopEnabled ? 'Desktop alerts enabled.' : 'Desktop alerts disabled.');
+  });
+  el('notif-perm-btn').addEventListener('click', async () => {
+    if (!('Notification' in window)) return;
+    await Notification.requestPermission().catch(() => {});
+    if (Notification.permission === 'granted') await syncPushSubscription();
+    updateNotifButtonUI();
   });
   el('theme-toggle-btn').addEventListener('click', () => {
     applyTheme(state.theme === 'dark' ? 'light' : 'dark');
@@ -1927,6 +2075,22 @@ function init() {
   // Inbox tabs (Chats / Message Requests)
   el('inbox-tab-chats').addEventListener('click', () => switchInboxTab('chats'));
   el('inbox-tab-requests').addEventListener('click', () => switchInboxTab('requests'));
+
+  // Per-chat mute toggle
+  el('mute-chat-btn').addEventListener('click', async () => {
+    const conv = findConv(state.activeConvId);
+    if (!conv) return;
+    const next = !conv.mutedForMe;
+    try {
+      await api.toggleMute(conv.id, next);
+      conv.mutedForMe = next;
+      updateMuteButton(conv);
+      renderConversationList();
+      showToast(next ? 'Chat muted — no sounds or desktop alerts.' : 'Chat unmuted.');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
 
   // Chat actions: clear all messages / delete chat for me
   el('clear-chat-btn').addEventListener('click', async () => {
@@ -2273,15 +2437,38 @@ function init() {
   // Global click dismisses popovers
   document.addEventListener('click', () => {
     emojiPopover.classList.add('hidden');
+    el('notif-popover').classList.add('hidden');
     document.querySelectorAll('.react-picker').forEach((p) => p.remove());
   });
 
   // Check existing session
   api.me()
-    .then((data) => enterApp(data.user))
+    .then(async (data) => {
+      enterApp(data.user);
+      await handleDeepLink();
+    })
     .catch(() => {
       el('auth-view').classList.remove('hidden');
     });
+}
+
+// Open a conversation pushed from a Web Push notification (?conv=ID or a
+// notificationclick postMessage).
+async function handleDeepLink() {
+  try {
+    const params = new URLSearchParams(location.search);
+    const convId = params.get('conv');
+    if (params.get('requests') === '1') switchInboxTab('requests');
+    if (convId) {
+      await new Promise((r) => setTimeout(r, 250));
+      await openConversation(convId);
+    }
+    if (convId || params.get('requests')) {
+      history.replaceState(null, '', location.pathname);
+    }
+  } catch {
+    // ignore bad links
+  }
 }
 
 init();

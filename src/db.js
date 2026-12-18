@@ -144,8 +144,19 @@ async function createDatabase({ dbPath, databaseUrl } = {}) {
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       role TEXT DEFAULT 'member',
       hidden INTEGER DEFAULT 0,
+      muted INTEGER DEFAULT 0,
       joined_at BIGINT NOT NULL,
       PRIMARY KEY (conversation_id, user_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      endpoint TEXT UNIQUE NOT NULL,
+      p256dh TEXT NOT NULL,
+      auth TEXT NOT NULL,
+      user_agent TEXT DEFAULT '',
+      created_at BIGINT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS media_files (
@@ -205,6 +216,7 @@ async function createDatabase({ dbPath, databaseUrl } = {}) {
       ALTER TABLE media_files ADD COLUMN IF NOT EXISTS data BYTEA;
       ALTER TABLE media_files ADD COLUMN IF NOT EXISTS original_name TEXT DEFAULT '';
       ALTER TABLE conversation_members ADD COLUMN IF NOT EXISTS hidden INTEGER DEFAULT 0;
+      ALTER TABLE conversation_members ADD COLUMN IF NOT EXISTS muted INTEGER DEFAULT 0;
     `);
   }
 
@@ -214,6 +226,7 @@ async function createDatabase({ dbPath, databaseUrl } = {}) {
     CREATE INDEX IF NOT EXISTS idx_conversations_users ON conversations(user1_id, user2_id);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_dm_pair ON conversations(user1_id, user2_id) WHERE is_group = 0;
     CREATE INDEX IF NOT EXISTS idx_conv_members_user ON conversation_members(user_id);
+    CREATE INDEX IF NOT EXISTS idx_push_subs_user ON push_subscriptions(user_id);
     CREATE INDEX IF NOT EXISTS idx_notes_expires ON notes(expires_at);
     CREATE INDEX IF NOT EXISTS idx_conversations_request ON conversations(request_state) WHERE request_state != 0;
   `);
@@ -271,6 +284,9 @@ async function migrateSqliteColumns(db) {
   const memberCols = await db.all('PRAGMA table_info(conversation_members)');
   if (!memberCols.some((c) => c.name === 'hidden')) {
     await db.exec('ALTER TABLE conversation_members ADD COLUMN hidden INTEGER DEFAULT 0;');
+  }
+  if (!memberCols.some((c) => c.name === 'muted')) {
+    await db.exec('ALTER TABLE conversation_members ADD COLUMN muted INTEGER DEFAULT 0;');
   }
 }
 
