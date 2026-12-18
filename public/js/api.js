@@ -45,6 +45,8 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ displayName, bio })
     }),
+  patchProfile: (fields) =>
+    request('/api/profile', { method: 'PATCH', body: JSON.stringify(fields) }),
   updatePassword: (currentPassword, newPassword) =>
     request('/api/profile/password', {
       method: 'POST',
@@ -89,6 +91,16 @@ export const api = {
   getUserSocial: (userId) => request(`/api/users/${encodeURIComponent(userId)}/social`),
   getFollowers: (userId) => request(`/api/users/${encodeURIComponent(userId)}/followers`),
   getFollowing: (userId) => request(`/api/users/${encodeURIComponent(userId)}/following`),
+  getFollowRequests: () => request('/api/follow-requests'),
+  acceptFollowRequest: (userId) =>
+    request(`/api/follow-requests/${encodeURIComponent(userId)}/accept`, { method: 'POST' }),
+  declineFollowRequest: (userId) =>
+    request(`/api/follow-requests/${encodeURIComponent(userId)}/decline`, { method: 'POST' }),
+  forwardMessage: (messageId, conversationId) =>
+    request(`/api/messages/${encodeURIComponent(messageId)}/forward`, {
+      method: 'POST',
+      body: JSON.stringify({ conversationId })
+    }),
   acceptRequest: (conversationId) =>
     request(`/api/conversations/${encodeURIComponent(conversationId)}/accept`, { method: 'POST' }),
   declineRequest: (conversationId) =>

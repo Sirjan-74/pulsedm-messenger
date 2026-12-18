@@ -114,6 +114,9 @@ async function createDatabase({ dbPath, databaseUrl } = {}) {
       avatar_color TEXT NOT NULL,
       avatar_media_id TEXT,
       is_bot INTEGER DEFAULT 0,
+      is_private INTEGER DEFAULT 0,
+      read_receipts_enabled INTEGER DEFAULT 1,
+      show_presence INTEGER DEFAULT 1,
       last_seen_at BIGINT NOT NULL,
       created_at BIGINT NOT NULL
     );
@@ -165,6 +168,7 @@ async function createDatabase({ dbPath, databaseUrl } = {}) {
     CREATE TABLE IF NOT EXISTS follows (
       follower_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       followee_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      status TEXT DEFAULT 'accepted',
       created_at BIGINT NOT NULL,
       PRIMARY KEY (follower_id, followee_id)
     );
@@ -230,6 +234,10 @@ async function createDatabase({ dbPath, databaseUrl } = {}) {
       ALTER TABLE conversation_members ADD COLUMN IF NOT EXISTS pinned INTEGER DEFAULT 0;
       ALTER TABLE conversation_members ADD COLUMN IF NOT EXISTS archived INTEGER DEFAULT 0;
       ALTER TABLE conversations ADD COLUMN IF NOT EXISTS theme TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS is_private INTEGER DEFAULT 0;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS read_receipts_enabled INTEGER DEFAULT 1;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS show_presence INTEGER DEFAULT 1;
+      ALTER TABLE follows ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'accepted';
     `);
   }
 
@@ -311,6 +319,20 @@ async function migrateSqliteColumns(db) {
   if (!convCols.some((c) => c.name === 'theme')) {
     await db.exec('ALTER TABLE conversations ADD COLUMN theme TEXT;');
   }
+  const userCols = await db.all('PRAGMA table_info(users)');
+  if (!userCols.some((c) => c.name === 'is_private')) {
+    await db.exec('ALTER TABLE users ADD COLUMN is_private INTEGER DEFAULT 0;');
+  }
+  if (!userCols.some((c) => c.name === 'read_receipts_enabled')) {
+    await db.exec('ALTER TABLE users ADD COLUMN read_receipts_enabled INTEGER DEFAULT 1;');
+  }
+  if (!userCols.some((c) => c.name === 'show_presence')) {
+    await db.exec('ALTER TABLE users ADD COLUMN show_presence INTEGER DEFAULT 1;');
+  }
+  const followCols = await db.all('PRAGMA table_info(follows)');
+  if (!followCols.some((c) => c.name === 'status')) {
+    await db.exec("ALTER TABLE follows ADD COLUMN status TEXT DEFAULT 'accepted';");
+  }
 }
 
 async function backfillConversationMembers(db) {
@@ -382,6 +404,7 @@ async function resolvePersistentSessionSecret(db, secretFilePath, fallbackLoader
 
 function toPublicUser(row, onlineSet = null) {
   if (!row) return null;
+  const presenceHidden = row.show_presence === 0;
   return {
     id: row.id,
     username: row.username,
@@ -391,7 +414,8 @@ function toPublicUser(row, onlineSet = null) {
     avatarUrl: row.avatar_media_id ? `/api/media/${row.avatar_media_id}` : null,
     isBot: Boolean(row.is_bot),
     isOnline: Boolean(row.is_bot) || (onlineSet ? onlineSet.has(row.id) : false),
-    lastSeenAt: row.last_seen_at
+    lastSeenAt: presenceHidden ? null : row.last_seen_at,
+    showPresence: !presenceHidden
   };
 }
 

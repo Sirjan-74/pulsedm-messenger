@@ -13,9 +13,10 @@ const state = {
   archivedCount: 0,
   archivedUnread: 0,
   inboxView: 'main', // 'main' | 'archived'
-  followListTab: 'followers', // 'followers' | 'following'
+  followListTab: 'followers', // 'followers' | 'following' | 'requests'
   followDrawerUserId: null,
   followDrawerState: null,
+  forwardMsg: null,
   requests: [],
   inboxTab: 'chats', // 'chats' | 'requests'
   activeConvId: null,
@@ -427,6 +428,9 @@ async function handleWsEvent(ev) {
         })
         .catch(() => {});
     }
+  } else if (ev.type === 'follow:accepted') {
+    showToast(`✅ ${ev.by?.displayName || 'Someone'} accepted your follow request`);
+    loadProfileSocial();
   } else if (ev.type === 'presence') {
     for (const c of state.conversations) {
       if (c.otherUser && c.otherUser.id === ev.userId) {
@@ -1130,6 +1134,9 @@ function updateActiveHeader(conv) {
     el('peer-status').textContent = `@${peer.username} · ⏳ Request sent, awaiting approval`;
   } else if (peer.isOnline) {
     el('peer-status').textContent = `@${peer.username} · Active now`;
+  } else if (peer.showPresence === false) {
+    // Hidden presence: handle only — no online/last-seen info.
+    el('peer-status').textContent = `@${peer.username}`;
   } else {
     el('peer-status').textContent = `@${peer.username} · Last seen ${relativeTime(peer.lastSeenAt)}`;
   }
@@ -1308,7 +1315,17 @@ function renderMessages() {
       replyBtn.textContent = '↩';
       replyBtn.addEventListener('click', () => setReplyTo(msg));
 
-      actions.append(reactBtn, replyBtn);
+      const fwdBtn = document.createElement('button');
+      fwdBtn.type = 'button';
+      fwdBtn.className = 'msg-act-btn';
+      fwdBtn.title = 'Forward';
+      fwdBtn.textContent = '↗';
+      fwdBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openForwardPicker(msg);
+      });
+
+      actions.append(reactBtn, replyBtn, fwdBtn);
 
       if (isOut) {
         const delBtn = document.createElement('button');
@@ -1671,11 +1688,58 @@ function buildUserRow(u) {
   return row;
 }
 
+// ---- Forward message: pick a chat, copy the message there ----
+function openForwardPicker(msg) {
+  state.forwardMsg = msg;
+  const listEl = el('forward-list');
+  listEl.innerHTML = '';
+  const targets = state.conversations.filter((c) => c.id !== msg.conversationId);
+  if (!targets.length) {
+    listEl.innerHTML = '<p class="muted-hint" style="padding:12px">No other chats to forward to.</p>';
+  }
+  for (const conv of targets) {
+    const row = document.createElement('div');
+    row.className = 'follow-row';
+
+    const av = document.createElement('div');
+    av.className = 'avatar';
+    renderAvatar(av, conv.otherUser || { displayName: getConvDisplay(conv).title }, true);
+
+    const info = document.createElement('div');
+    info.className = 'follow-row-info';
+    const name = document.createElement('span');
+    name.className = 'follow-row-name';
+    name.textContent = getConvDisplay(conv).title;
+    info.append(name);
+
+    row.append(av, info);
+    row.addEventListener('click', () => forwardToConversation(conv));
+    listEl.appendChild(row);
+  }
+  el('forward-modal').classList.remove('hidden');
+}
+
+async function forwardToConversation(conv) {
+  const msg = state.forwardMsg;
+  if (!msg) return;
+  try {
+    await api.forwardMessage(msg.id, conv.id);
+    el('forward-modal').classList.add('hidden');
+    state.forwardMsg = null;
+    showToast(`Forwarded to ${getConvDisplay(conv).title}`);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
 function openProfileModal() {
   if (!state.user) return;
   renderAvatar(el('profile-modal-avatar'), state.user, false);
   el('profile-display-name').value = state.user.displayName;
   el('profile-bio').value = state.user.bio || '';
+  el('privacy-private-cb').checked = Boolean(state.user.isPrivate);
+  el('privacy-receipts-cb').checked = state.user.readReceipts !== false;
+  el('privacy-presence-cb').checked = state.user.showPresence !== false;
   el('password-form').reset();
   el('profile-modal').classList.remove('hidden');
   loadBlockedUsersList();
@@ -1689,6 +1753,9 @@ async function loadProfileSocial() {
     const s = await api.getUserSocial(state.user.id);
     el('profile-followers-count').textContent = String(s.followersCount);
     el('profile-following-count').textContent = String(s.followingCount);
+    const rc = s.requestsCount || 0;
+    el('profile-requests-count').textContent = String(rc);
+    el('profile-requests-btn').classList.toggle('hidden', rc === 0);
   } catch {
     // profile counts are non-critical
   }
@@ -1697,17 +1764,19 @@ async function loadProfileSocial() {
 // --- FOLLOW LISTS (friend list modal) ---
 
 function openFollowList(tab) {
-  state.followListTab = tab === 'following' ? 'following' : 'followers';
+  state.followListTab = ['followers', 'following', 'requests'].includes(tab) ? tab : 'followers';
   el('follow-list-modal').classList.remove('hidden');
   renderFollowTabs();
   loadFollowList();
 }
 
 function renderFollowTabs() {
-  const isFollowers = state.followListTab === 'followers';
-  el('follow-tab-followers').classList.toggle('active', isFollowers);
-  el('follow-tab-following').classList.toggle('active', !isFollowers);
-  el('follow-list-title').textContent = isFollowers ? 'Followers' : 'Following';
+  const tab = state.followListTab;
+  el('follow-tab-followers').classList.toggle('active', tab === 'followers');
+  el('follow-tab-following').classList.toggle('active', tab === 'following');
+  el('follow-tab-requests').classList.toggle('active', tab === 'requests');
+  el('follow-list-title').textContent =
+    tab === 'followers' ? 'Followers' : tab === 'following' ? 'Following' : 'Follow requests';
 }
 
 async function loadFollowList() {
@@ -1715,14 +1784,19 @@ async function loadFollowList() {
   const listEl = el('follow-list');
   listEl.innerHTML = '<p class="muted-hint" style="padding:12px">Loading…</p>';
   try {
-    const data = state.followListTab === 'followers'
-      ? await api.getFollowers(state.user.id)
-      : await api.getFollowing(state.user.id);
+    const isRequests = state.followListTab === 'requests';
+    const data = isRequests
+      ? await api.getFollowRequests()
+      : state.followListTab === 'followers'
+        ? await api.getFollowers(state.user.id)
+        : await api.getFollowing(state.user.id);
     listEl.innerHTML = '';
     if (!data.users.length) {
-      const hint = state.followListTab === 'followers'
-        ? 'No followers yet.'
-        : 'You are not following anyone yet.';
+      const hint = isRequests
+        ? 'No pending follow requests.'
+        : state.followListTab === 'followers'
+          ? 'No followers yet.'
+          : 'You are not following anyone yet.';
       listEl.innerHTML = `<p class="muted-hint" style="padding:12px">${hint}</p>`;
       return;
     }
@@ -1746,6 +1820,49 @@ async function loadFollowList() {
 
       const action = document.createElement('button');
       action.type = 'button';
+      if (isRequests) {
+        // Pending follow request: Accept / Decline instead of a follow toggle.
+        const wrap = document.createElement('div');
+        wrap.className = 'follow-request-actions';
+        const acceptBtn = document.createElement('button');
+        acceptBtn.type = 'button';
+        acceptBtn.className = 'btn-primary btn-sm';
+        acceptBtn.textContent = '✓ Accept';
+        const declineBtn = document.createElement('button');
+        declineBtn.type = 'button';
+        declineBtn.className = 'btn-secondary btn-sm';
+        declineBtn.textContent = 'Decline';
+        acceptBtn.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          try {
+            await api.acceptFollowRequest(u.id);
+            showToast('Follow request accepted.');
+            loadFollowList();
+            loadProfileSocial();
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
+        declineBtn.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          try {
+            await api.declineFollowRequest(u.id);
+            showToast('Request declined.');
+            loadFollowList();
+            loadProfileSocial();
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
+        wrap.append(acceptBtn, declineBtn);
+        row.append(av, info, wrap);
+        row.addEventListener('click', () => {
+          el('follow-list-modal').classList.add('hidden');
+          startChatWithUser(u.id);
+        });
+        listEl.appendChild(row);
+        continue;
+      }
       action.className = u.isFollowing ? 'btn-secondary btn-sm' : 'btn-primary btn-sm';
       action.textContent = u.isFollowing ? 'Following' : 'Follow';
       action.addEventListener('click', async (e) => {
@@ -1806,7 +1923,17 @@ function renderFollowDrawerState(s) {
   el('follow-badge').classList.toggle('hidden', !s.isFollowedBy);
   el('follow-counts').textContent = `${s.followersCount} followers · ${s.followingCount} following`;
   const btn = el('follow-toggle-btn');
-  btn.textContent = s.isFollowing ? 'Following ✓' : 'Follow';
+  const actions = el('follow-request-actions');
+  // Incoming follow request (private account) -> show Accept / Decline instead.
+  const incoming = Boolean(s.hasRequestedMe);
+  actions.classList.toggle('hidden', !incoming);
+  btn.classList.toggle('hidden', incoming);
+  if (incoming) return;
+  btn.textContent = s.isFollowing
+    ? 'Following ✓'
+    : s.isRequested
+      ? 'Requested — tap to cancel'
+      : 'Follow';
   btn.classList.toggle('btn-primary', !s.isFollowing);
   btn.classList.toggle('btn-secondary', s.isFollowing);
 }
@@ -2473,7 +2600,12 @@ function init() {
   // Follow lists (friend list modal)
   el('profile-followers-btn').addEventListener('click', () => openFollowList('followers'));
   el('profile-following-btn').addEventListener('click', () => openFollowList('following'));
+  el('profile-requests-btn').addEventListener('click', () => openFollowList('requests'));
   el('close-follow-list-modal').addEventListener('click', () => el('follow-list-modal').classList.add('hidden'));
+  el('close-forward-modal').addEventListener('click', () => {
+    el('forward-modal').classList.add('hidden');
+    state.forwardMsg = null;
+  });
   el('follow-tab-followers').addEventListener('click', () => {
     state.followListTab = 'followers';
     renderFollowTabs();
@@ -2481,6 +2613,11 @@ function init() {
   });
   el('follow-tab-following').addEventListener('click', () => {
     state.followListTab = 'following';
+    renderFollowTabs();
+    loadFollowList();
+  });
+  el('follow-tab-requests').addEventListener('click', () => {
+    state.followListTab = 'requests';
     renderFollowTabs();
     loadFollowList();
   });
@@ -2492,7 +2629,9 @@ function init() {
     const btn = el('follow-toggle-btn');
     btn.disabled = true;
     try {
-      const res = state.followDrawerState?.isFollowing
+      const s = state.followDrawerState;
+      // Following, or waiting on a request -> unfollow cancels both.
+      const res = s?.isFollowing || s?.isRequested
         ? await api.unfollowUser(targetId)
         : await api.followUser(targetId);
       state.followDrawerState = res;
@@ -2504,6 +2643,28 @@ function init() {
       btn.disabled = false;
     }
   });
+
+  // Accept / decline an incoming follow request (private accounts)
+  async function respondToFollowRequest(accepted) {
+    const targetId = state.followDrawerUserId;
+    if (!targetId) return;
+    try {
+      if (accepted) await api.acceptFollowRequest(targetId);
+      else await api.declineFollowRequest(targetId);
+      showToast(accepted ? 'Follow request accepted.' : 'Request declined.');
+      const s = await api.getUserSocial(targetId);
+      state.followDrawerState = s;
+      renderFollowDrawerState(s);
+      loadProfileSocial();
+      if (state.followListTab === 'requests' && !el('follow-list-modal').classList.contains('hidden')) {
+        loadFollowList();
+      }
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+  el('follow-accept-btn').addEventListener('click', () => respondToFollowRequest(true));
+  el('follow-decline-btn').addEventListener('click', () => respondToFollowRequest(false));
 
   // Per-chat mute toggle
   el('mute-chat-btn').addEventListener('click', async () => {
@@ -2709,6 +2870,24 @@ function init() {
       showToast(err.message);
     }
   });
+
+  // Privacy toggles (private account, read receipts, presence)
+  async function applyPrivacyFlag(field, value, cb) {
+    cb.disabled = true;
+    try {
+      const data = await api.patchProfile({ [field]: value });
+      state.user = data.user;
+      showToast('Privacy setting saved.');
+    } catch (err) {
+      showToast(err.message);
+      cb.checked = !value; // revert on failure
+    } finally {
+      cb.disabled = false;
+    }
+  }
+  el('privacy-private-cb').addEventListener('change', (e) => applyPrivacyFlag('isPrivate', e.target.checked, e.target));
+  el('privacy-receipts-cb').addEventListener('change', (e) => applyPrivacyFlag('readReceipts', e.target.checked, e.target));
+  el('privacy-presence-cb').addEventListener('change', (e) => applyPrivacyFlag('showPresence', e.target.checked, e.target));
   el('password-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {

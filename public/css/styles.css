@@ -2391,3 +2391,41 @@ textarea {
   font-size: 12px;
   white-space: nowrap;
 }
+
+/* ---------- Privacy toggles (profile modal) ---------- */
+.privacy-form h4 {
+  margin: 0 0 6px;
+  font-size: 14px;
+}
+.privacy-toggle {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 7px 0;
+  cursor: pointer;
+  font-size: 13.5px;
+  line-height: 1.45;
+}
+.privacy-toggle input {
+  accent-color: var(--ig-accent);
+  margin-top: 2px;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+/* ---------- Follow request accept/decline ---------- */
+.follow-request-actions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.follow-request-actions .btn-sm {
+  flex: 1;
+  white-space: nowrap;
+}
+.info-section .follow-request-actions {
+  width: 100%;
+  margin-top: 6px;
+}
