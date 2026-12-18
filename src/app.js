@@ -307,7 +307,7 @@ async function createApp(options = {}) {
 
     const lastRow = await db.get(
       `SELECT * FROM messages
-       WHERE conversation_id = ?
+       WHERE conversation_id = ? AND is_deleted = 0
        ORDER BY created_at DESC
        LIMIT 1`,
       conv.id
@@ -450,6 +450,13 @@ async function createApp(options = {}) {
 
   app.use(cookieParser());
   app.use(express.json({ limit: '1mb' }));
+
+  // API responses must never be served from the browser's HTTP cache —
+  // a stale cached inbox/messages response would resurrect cleared chats.
+  app.use('/api', (req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    next();
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -1258,7 +1265,7 @@ async function createApp(options = {}) {
     if (before && Number.isFinite(before)) {
       rows = await db.all(
         `SELECT * FROM messages
-         WHERE conversation_id = ? AND created_at < ?
+         WHERE conversation_id = ? AND is_deleted = 0 AND created_at < ?
          ORDER BY created_at DESC
          LIMIT ?`,
         conv.id,
@@ -1268,7 +1275,7 @@ async function createApp(options = {}) {
     } else {
       rows = await db.all(
         `SELECT * FROM messages
-         WHERE conversation_id = ?
+         WHERE conversation_id = ? AND is_deleted = 0
          ORDER BY created_at DESC
          LIMIT ?`,
         conv.id,
