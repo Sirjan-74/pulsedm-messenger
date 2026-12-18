@@ -151,6 +151,9 @@ function switchAuthTab(mode) {
   el('tab-signup').setAttribute('aria-selected', String(!isLogin));
   el('login-form').classList.toggle('hidden', !isLogin);
   el('signup-form').classList.toggle('hidden', isLogin);
+  // Leaving the signup flow abandons any pending email verification.
+  el('otp-section').classList.add('hidden');
+  state.pendingSignup = null;
   showAuthError('');
 }
 
@@ -205,6 +208,9 @@ function exitToAuth() {
   el('auth-view').classList.remove('hidden');
   el('login-form').reset();
   el('signup-form').reset();
+  el('otp-section').classList.add('hidden');
+  el('otp-code').value = '';
+  state.pendingSignup = null;
   showAuthError('');
 }
 
@@ -2485,10 +2491,87 @@ function init() {
         email: el('signup-email').value,
         password: el('signup-password').value
       });
+      if (data.verificationRequired) {
+        // Email verification enabled: show the OTP step (no account yet).
+        state.pendingSignup = { pendingId: data.pendingId, email: data.email };
+        el('otp-email-label').textContent = data.email;
+        el('signup-form').classList.add('hidden');
+        el('otp-section').classList.remove('hidden');
+        el('otp-code').value = '';
+        startOtpResendCooldown(60);
+        showAuthError('');
+        el('otp-code').focus();
+        return;
+      }
       enterApp(data.user);
     } catch (err) {
       showAuthError(err.message);
     }
+  });
+
+  // ---- Email OTP verification step ----
+  function startOtpResendCooldown(seconds) {
+    const btn = el('otp-resend-btn');
+    let left = seconds;
+    btn.disabled = true;
+    btn.textContent = `Resend in ${left}s`;
+    const timer = setInterval(() => {
+      left -= 1;
+      if (left <= 0 || !state.pendingSignup) {
+        clearInterval(timer);
+        btn.disabled = false;
+        btn.textContent = 'Resend code';
+        return;
+      }
+      btn.textContent = `Resend in ${left}s`;
+    }, 1000);
+  }
+
+  async function submitOtpVerification() {
+    if (!state.pendingSignup) return;
+    const code = el('otp-code').value.trim();
+    if (!/^\d{6}$/.test(code)) {
+      showAuthError('Enter the 6-digit verification code.');
+      return;
+    }
+    showAuthError('');
+    const btn = el('otp-verify-btn');
+    btn.disabled = true;
+    try {
+      const data = await api.verifyOtp(state.pendingSignup.pendingId, code);
+      state.pendingSignup = null;
+      enterApp(data.user);
+    } catch (err) {
+      showAuthError(err.message);
+      btn.disabled = false;
+    }
+  }
+
+  el('otp-verify-btn').addEventListener('click', submitOtpVerification);
+  el('otp-code').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitOtpVerification();
+    }
+  });
+  el('otp-resend-btn').addEventListener('click', async () => {
+    if (!state.pendingSignup) return;
+    showAuthError('');
+    try {
+      await api.resendOtp(state.pendingSignup.email);
+      startOtpResendCooldown(60);
+      showToast('Verification code resent.');
+    } catch (err) {
+      showAuthError(err.message);
+    }
+  });
+  el('otp-back-btn').addEventListener('click', () => {
+    state.pendingSignup = null;
+    el('otp-section').classList.add('hidden');
+    el('otp-code').value = '';
+    el('signup-form').classList.remove('hidden');
+    showAuthError('');
+    el('signup-email').focus();
   });
 
   // Top sidebar actions

@@ -37,6 +37,16 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload)
     }),
+  verifyOtp: (pendingId, code) =>
+    request('/api/auth/verify-otp', {
+      method: 'POST',
+      body: JSON.stringify({ pendingId, code })
+    }),
+  resendOtp: (email) =>
+    request('/api/auth/resend-otp', {
+      method: 'POST',
+      body: JSON.stringify({ email })
+    }),
   logout: () => request('/api/auth/logout', { method: 'POST' }),
   logoutAll: () => request('/api/auth/logout-all', { method: 'POST' }),
 

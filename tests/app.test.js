@@ -2093,3 +2093,238 @@ test('forward messages to another chat with media copy and guards', async () => 
 
   hanaWs.close();
 });
+
+test('email OTP verification: account only created after the emailed code', async () => {
+  const net = require('node:net');
+
+  // ---- Minimal SMTP server that records every delivered message ----
+  const mails = [];
+  const smtpServer = net.createServer((socket) => {
+    let buffer = '';
+    let dataMode = false;
+    let dataBuf = '';
+    socket.write('220 test.local ESMTP\r\n');
+    socket.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      for (;;) {
+        if (dataMode) {
+          const endIdx = buffer.indexOf('\r\n.\r\n');
+          if (endIdx === -1) {
+            dataBuf += buffer;
+            buffer = '';
+            break;
+          }
+          dataBuf += buffer.slice(0, endIdx);
+          buffer = buffer.slice(endIdx + 5);
+          dataMode = false;
+          mails.push(dataBuf);
+          dataBuf = '';
+          socket.write('250 OK\r\n');
+          continue;
+        }
+        const lineEnd = buffer.indexOf('\r\n');
+        if (lineEnd === -1) break;
+        const line = buffer.slice(0, lineEnd);
+        buffer = buffer.slice(lineEnd + 2);
+        const upper = line.toUpperCase();
+        if (upper.startsWith('EHLO')) {
+          socket.write('250-test.local\r\n250-8BITMIME\r\n250 OK\r\n');
+        } else if (upper.startsWith('MAIL FROM') || upper.startsWith('RCPT TO')) {
+          socket.write('250 OK\r\n');
+        } else if (upper === 'DATA') {
+          dataMode = true;
+          socket.write('354 End data with <CR><LF>.<CR><LF>\r\n');
+        } else if (upper === 'QUIT') {
+          socket.write('221 Bye\r\n');
+          socket.end();
+        } else {
+          socket.write('250 OK\r\n');
+        }
+      }
+    });
+    socket.on('error', () => {});
+  });
+  await new Promise((resolve) => smtpServer.listen(0, '127.0.0.1', resolve));
+  const smtpPort = smtpServer.address().port;
+
+  const otpTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'instadm-otp-'));
+  const otpApp = await createApp({
+    dbPath: path.join(otpTmp, 'otp.db'),
+    uploadDir: path.join(otpTmp, 'uploads'),
+    secretFilePath: path.join(otpTmp, '.secret'),
+    databaseUrl: '',
+    disableRateLimit: true,
+    pushLib: pushLibStub,
+    smtp: { host: '127.0.0.1', port: smtpPort, secure: false, from: 'PulsedM <no-reply@test.local>' },
+    otpCooldownMs: 1200 // short cooldown so resend is testable quickly
+  });
+  await new Promise((resolve) => otpApp.server.listen(0, '127.0.0.1', resolve));
+  const otpBase = `http://127.0.0.1:${otpApp.server.address().port}`;
+
+  async function otpReq(urlPath, { method = 'GET', cookie = '', body = null } = {}) {
+    const hdrs = {};
+    if (cookie) hdrs.Cookie = cookie;
+    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) hdrs['X-Requested-With'] = 'XMLHttpRequest';
+    let payload = body;
+    if (body && typeof body === 'object') {
+      hdrs['Content-Type'] = 'application/json';
+      payload = JSON.stringify(body);
+    }
+    const res = await fetch(`${otpBase}${urlPath}`, { method, headers: hdrs, body: payload });
+    const ct = res.headers.get('content-type') || '';
+    const data = ct.includes('application/json') ? await res.json() : await res.arrayBuffer();
+    return { res, data, cookie: extractCookie(res) };
+  }
+
+  const latestCode = () => {
+    const m = String(mails[mails.length - 1] || '').match(/verification code is: (\d{6})/);
+    assert.ok(m, 'OTP email captured');
+    return m[1];
+  };
+  const wrongFor = (code) => (code === '000000' ? '111111' : '000000');
+
+  try {
+    // 1. Signup holds the account back until the code is confirmed.
+    const signup = await otpReq('/api/auth/signup', {
+      method: 'POST',
+      body: { username: 'otptest', displayName: 'OTP Tester', email: 'otp@example.com', password: 'Password123!' }
+    });
+    assert.equal(signup.res.status, 201);
+    assert.equal(signup.data.verificationRequired, true);
+    assert.ok(signup.data.pendingId, 'pendingId returned');
+    assert.equal(signup.cookie, null, 'no session before verification');
+    assert.equal(mails.length, 1, 'verification email sent');
+
+    // The account does not exist yet -> login must fail.
+    const earlyLogin = await otpReq('/api/auth/login', {
+      method: 'POST',
+      body: { identifier: 'otptest', password: 'Password123!' }
+    });
+    assert.equal(earlyLogin.res.status, 401);
+
+    // 2. Wrong codes are rejected with an attempts-left hint.
+    const firstCode = latestCode();
+    const wrong1 = await otpReq('/api/auth/verify-otp', {
+      method: 'POST',
+      body: { pendingId: signup.data.pendingId, code: wrongFor(firstCode) }
+    });
+    assert.equal(wrong1.res.status, 400);
+    assert.match(wrong1.data.error, /4 attempts left/);
+
+    // 3. Resend respects the cooldown, then issues a fresh code.
+    const earlyResend = await otpReq('/api/auth/resend-otp', {
+      method: 'POST',
+      body: { email: 'otp@example.com' }
+    });
+    assert.equal(earlyResend.res.status, 429);
+    await new Promise((r) => setTimeout(r, 1300));
+    const resend = await otpReq('/api/auth/resend-otp', {
+      method: 'POST',
+      body: { email: 'otp@example.com' }
+    });
+    assert.equal(resend.res.status, 200);
+    assert.equal(mails.length, 2, 'second email sent');
+    const newCode = latestCode();
+
+    // 4. Five wrong attempts lock the pending signup.
+    for (let i = 0; i < 5; i++) {
+      const wrong = await otpReq('/api/auth/verify-otp', {
+        method: 'POST',
+        body: { pendingId: signup.data.pendingId, code: wrongFor(newCode) }
+      });
+      assert.equal(wrong.res.status, 400);
+    }
+    const locked = await otpReq('/api/auth/verify-otp', {
+      method: 'POST',
+      body: { pendingId: signup.data.pendingId, code: newCode }
+    });
+    assert.equal(locked.res.status, 400);
+    assert.match(locked.data.error, /sign up again/);
+
+    // 5. Signing up again replaces the dead pending signup.
+    const retry = await otpReq('/api/auth/signup', {
+      method: 'POST',
+      body: { username: 'otptest', displayName: 'OTP Tester', email: 'otp@example.com', password: 'Password123!' }
+    });
+    assert.equal(retry.res.status, 201);
+    assert.equal(retry.data.verificationRequired, true);
+    assert.notEqual(retry.data.pendingId, signup.data.pendingId, 'fresh pendingId on retry');
+    assert.equal(mails.length, 3, 'third email sent');
+
+    // 6. Correct code creates the account and logs the user in.
+    const finalCode = latestCode();
+    const ok = await otpReq('/api/auth/verify-otp', {
+      method: 'POST',
+      body: { pendingId: retry.data.pendingId, code: finalCode }
+    });
+    assert.equal(ok.res.status, 201);
+    assert.equal(ok.data.user.username, 'otptest');
+    assert.ok(ok.cookie, 'session issued on verification');
+    const me = await otpReq('/api/auth/me', { cookie: ok.cookie });
+    assert.equal(me.data.user.username, 'otptest');
+
+    // Password login works now that the account exists.
+    const login = await otpReq('/api/auth/login', {
+      method: 'POST',
+      body: { identifier: 'otptest', password: 'Password123!' }
+    });
+    assert.equal(login.res.status, 200);
+
+    // Same email cannot register twice.
+    const dup = await otpReq('/api/auth/signup', {
+      method: 'POST',
+      body: { username: 'othername', displayName: 'Other', email: 'otp@example.com', password: 'Password123!' }
+    });
+    assert.equal(dup.res.status, 409);
+
+    // 7. Expired codes are rejected (separate short-TTL app instance).
+    const expTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'instadm-otp-exp-'));
+    const expApp = await createApp({
+      dbPath: path.join(expTmp, 'otp.db'),
+      uploadDir: path.join(expTmp, 'uploads'),
+      secretFilePath: path.join(expTmp, '.secret'),
+      databaseUrl: '',
+      disableRateLimit: true,
+      pushLib: pushLibStub,
+      smtp: { host: '127.0.0.1', port: smtpPort, secure: false, from: 'PulsedM <no-reply@test.local>' },
+      otpTtlMs: 150
+    });
+    await new Promise((resolve) => expApp.server.listen(0, '127.0.0.1', resolve));
+    const expBase = `http://127.0.0.1:${expApp.server.address().port}`;
+    try {
+      const expSignupRes = await fetch(`${expBase}/api/auth/signup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+        body: JSON.stringify({ username: 'expuser', displayName: 'Exp User', email: 'exp@example.com', password: 'Password123!' })
+      });
+      const expSignup = await expSignupRes.json();
+      assert.equal(expSignupRes.status, 201);
+      const expCode = latestCode();
+      await new Promise((r) => setTimeout(r, 250));
+      const expVerifyRes = await fetch(`${expBase}/api/auth/verify-otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+        body: JSON.stringify({ pendingId: expSignup.pendingId, code: expCode })
+      });
+      const expVerify = await expVerifyRes.json();
+      assert.equal(expVerifyRes.status, 400);
+      assert.match(expVerify.error, /expired/i);
+    } finally {
+      await expApp.close();
+      fs.rmSync(expTmp, { recursive: true, force: true });
+    }
+
+    // 8. Main server (no SMTP) keeps instant signup — verification stays opt-in.
+    const control = await apiReq('/api/auth/signup', {
+      method: 'POST',
+      body: { username: 'noSmtpUser', displayName: 'No SMTP', email: 'nosmtp@example.com', password: 'Password123!' }
+    });
+    assert.equal(control.res.status, 201);
+    assert.ok(!control.data.verificationRequired, 'no OTP when SMTP is not configured');
+    assert.ok(control.cookie, 'instant session without SMTP');
+  } finally {
+    await otpApp.close();
+    smtpServer.close();
+    fs.rmSync(otpTmp, { recursive: true, force: true });
+  }
+});

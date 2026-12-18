@@ -37,6 +37,7 @@ const {
   pickAvatarColor
 } = require('./security');
 const { sendWelcomeFromBot, scheduleBotReply } = require('./bot');
+const { resolveSmtpConfig, createMailer, sendVerificationEmail } = require('./mail');
 
 const ALLOWED_REACTIONS = new Set(['❤️', '😂', '😮', '😢', '🙏', '👍', '🔥', '👏']);
 
@@ -439,6 +440,49 @@ async function createApp(options = {}) {
     return sessionId;
   }
 
+  // --- Email OTP verification -------------------------------------------
+  // Active only when SMTP is configured (option or SMTP_HOST env). Without
+  // it, signup behaves exactly as before: instant account creation.
+  const smtpConfig = resolveSmtpConfig(options);
+  const emailMailer = smtpConfig ? createMailer(smtpConfig) : null;
+  const OTP_TTL_MS = Number(options.otpTtlMs) || 10 * 60 * 1000;
+  const OTP_RESEND_COOLDOWN_MS = Number(options.otpCooldownMs) || 60 * 1000;
+  const OTP_MAX_ATTEMPTS = 5;
+  const OTP_TTL_MINUTES = Math.max(1, Math.round(OTP_TTL_MS / 60000));
+
+  // Creates (or replaces) the pending signup row and emails the code.
+  // Returns the pendingId; throws when the email could not be sent.
+  async function issueOtpPending({ username, displayName, email, passwordHash, avatarColor }) {
+    const now = Date.now();
+    // Retry-safe: a signup retry for the same email replaces the old code.
+    await db.run('DELETE FROM pending_registrations WHERE email = ?', email);
+    await db.run('DELETE FROM pending_registrations WHERE otp_expires_at < ?', now);
+    const pendingId = crypto.randomUUID();
+    const code = String(crypto.randomInt(100000, 1000000));
+    await db.run(
+      `INSERT INTO pending_registrations
+         (id, username, display_name, email, password_hash, avatar_color, otp_hash, attempts, otp_expires_at, last_sent_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+      pendingId, username, displayName, email, passwordHash, avatarColor,
+      hashPassword(code), now + OTP_TTL_MS, now, now
+    );
+    try {
+      await sendVerificationEmail({
+        mailer: emailMailer,
+        from: smtpConfig.from,
+        to: email,
+        displayName,
+        code,
+        ttlMinutes: OTP_TTL_MINUTES
+      });
+    } catch (err) {
+      await db.run('DELETE FROM pending_registrations WHERE id = ?', pendingId);
+      console.error('OTP email failed:', err.message);
+      throw err;
+    }
+    return pendingId;
+  }
+
   // Security headers
   app.use(
     helmet({
@@ -542,10 +586,29 @@ async function createApp(options = {}) {
       return res.status(409).json({ error: 'Username or email is already registered.' });
     }
 
-    const userId = crypto.randomUUID();
-    const now = Date.now();
     const passwordHash = hashPassword(req.body.password);
     const avatarColor = pickAvatarColor(username);
+
+    // Email verification enabled (SMTP configured): the account is only
+    // created after the emailed OTP is confirmed — no session yet.
+    if (emailMailer) {
+      const nameTaken = await db.get(
+        'SELECT id, email FROM pending_registrations WHERE username = ?',
+        username
+      );
+      if (nameTaken && nameTaken.email !== email) {
+        return res.status(409).json({ error: 'Username or email is already registered.' });
+      }
+      try {
+        const pendingId = await issueOtpPending({ username, displayName, email, passwordHash, avatarColor });
+        return res.status(201).json({ verificationRequired: true, pendingId, email });
+      } catch (err) {
+        return res.status(500).json({ error: 'Could not send the verification email. Please try again.' });
+      }
+    }
+
+    const userId = crypto.randomUUID();
+    const now = Date.now();
 
     await db.run(
       `INSERT INTO users (id, username, display_name, email, password_hash, bio, avatar_color, is_bot, last_seen_at, created_at)
@@ -570,6 +633,124 @@ async function createApp(options = {}) {
         email: created.email
       }
     });
+  }));
+
+  // Confirm the emailed OTP and create the account (verification flow only).
+  app.post('/api/auth/verify-otp', authLimiter, asyncHandler(async (req, res) => {
+    if (!emailMailer) {
+      return res.status(404).json({ error: 'Email verification is not enabled.' });
+    }
+    const pendingId = typeof req.body?.pendingId === 'string' ? req.body.pendingId : '';
+    const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+    if (!pendingId || !/^\d{6}$/.test(code)) {
+      return res.status(400).json({ error: 'Enter the 6-digit verification code.' });
+    }
+
+    const pending = await db.get('SELECT * FROM pending_registrations WHERE id = ?', pendingId);
+    if (!pending) {
+      return res.status(400).json({ error: 'Verification expired. Please sign up again.' });
+    }
+    const now = Date.now();
+    if (pending.otp_expires_at < now) {
+      await db.run('DELETE FROM pending_registrations WHERE id = ?', pendingId);
+      return res.status(400).json({ error: 'Verification code expired. Please sign up again.' });
+    }
+    if (pending.attempts >= OTP_MAX_ATTEMPTS) {
+      await db.run('DELETE FROM pending_registrations WHERE id = ?', pendingId);
+      return res.status(400).json({ error: 'Too many incorrect attempts. Please sign up again.' });
+    }
+    if (!verifyPassword(code, pending.otp_hash)) {
+      await db.run(
+        'UPDATE pending_registrations SET attempts = attempts + 1 WHERE id = ?',
+        pendingId
+      );
+      const left = OTP_MAX_ATTEMPTS - (pending.attempts + 1);
+      return res.status(400).json({
+        error: left > 0
+          ? `Incorrect code. ${left} attempt${left === 1 ? '' : 's'} left.`
+          : 'Too many incorrect attempts. Please sign up again.'
+      });
+    }
+
+    // Code is correct -> create the real account (re-check for races).
+    const existing = await db.get(
+      'SELECT id FROM users WHERE username = ? OR email = ?',
+      pending.username,
+      pending.email
+    );
+    if (existing) {
+      await db.run('DELETE FROM pending_registrations WHERE id = ?', pendingId);
+      return res.status(409).json({ error: 'Username or email is already registered.' });
+    }
+
+    const userId = crypto.randomUUID();
+    const ts = Date.now();
+    await db.run(
+      `INSERT INTO users (id, username, display_name, email, password_hash, bio, avatar_color, is_bot, last_seen_at, created_at)
+       VALUES (?, ?, ?, ?, ?, '', ?, 0, ?, ?)`,
+      userId,
+      pending.username,
+      pending.display_name,
+      pending.email,
+      pending.password_hash,
+      pending.avatar_color,
+      ts,
+      ts
+    );
+    await db.run('DELETE FROM pending_registrations WHERE id = ?', pendingId);
+    await createSessionForUser(req, res, userId);
+    await sendWelcomeFromBot({ db, userId, emitToUser });
+
+    const created = await db.get('SELECT * FROM users WHERE id = ?', userId);
+    return res.status(201).json({
+      user: {
+        ...toPublicUser(created, getOnlineUserIds()),
+        email: created.email
+      }
+    });
+  }));
+
+  // Request a fresh OTP for a pending signup (60s cooldown).
+  app.post('/api/auth/resend-otp', authLimiter, asyncHandler(async (req, res) => {
+    if (!emailMailer) {
+      return res.status(404).json({ error: 'Email verification is not enabled.' });
+    }
+    const email = validateEmail(req.body?.email);
+    if (!email) {
+      return res.status(400).json({ error: 'Please enter a valid email address.' });
+    }
+    const pending = await db.get('SELECT * FROM pending_registrations WHERE email = ?', email);
+    if (!pending) {
+      return res.status(404).json({ error: 'No pending verification for this email.' });
+    }
+    const now = Date.now();
+    const waitMs = pending.last_sent_at + OTP_RESEND_COOLDOWN_MS - now;
+    if (waitMs > 0) {
+      return res.status(429).json({
+        error: `Please wait ${Math.ceil(waitMs / 1000)}s before requesting a new code.`,
+        retryAfterMs: waitMs
+      });
+    }
+
+    const code = String(crypto.randomInt(100000, 1000000));
+    await db.run(
+      'UPDATE pending_registrations SET otp_hash = ?, attempts = 0, otp_expires_at = ?, last_sent_at = ? WHERE id = ?',
+      hashPassword(code), now + OTP_TTL_MS, now, pending.id
+    );
+    try {
+      await sendVerificationEmail({
+        mailer: emailMailer,
+        from: smtpConfig.from,
+        to: email,
+        displayName: pending.display_name,
+        code,
+        ttlMinutes: OTP_TTL_MINUTES
+      });
+    } catch (err) {
+      console.error('OTP resend failed:', err.message);
+      return res.status(500).json({ error: 'Could not send the verification email. Please try again.' });
+    }
+    return res.status(200).json({ ok: true });
   }));
 
   app.post('/api/auth/login', authLimiter, asyncHandler(async (req, res) => {

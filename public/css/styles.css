@@ -2429,3 +2429,38 @@ textarea {
   width: 100%;
   margin-top: 6px;
 }
+
+/* ---------- Email OTP verification (auth) ---------- */
+.otp-title {
+  font-size: 16px;
+  font-weight: 600;
+  margin: 0 0 6px;
+}
+.otp-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 4px;
+}
+.otp-actions .btn-primary {
+  flex: 1;
+}
+.link-btn {
+  display: block;
+  width: 100%;
+  background: none;
+  border: none;
+  color: var(--ig-accent);
+  font-size: 13px;
+  cursor: pointer;
+  padding: 10px 0 2px;
+  text-align: center;
+}
+.link-btn:hover {
+  text-decoration: underline;
+}
+#otp-code {
+  letter-spacing: 6px;
+  font-size: 20px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
