@@ -151,6 +151,7 @@ async function createDatabase({ dbPath, databaseUrl } = {}) {
       muted INTEGER DEFAULT 0,
       pinned INTEGER DEFAULT 0,
       archived INTEGER DEFAULT 0,
+      folder TEXT,
       joined_at BIGINT NOT NULL,
       PRIMARY KEY (conversation_id, user_id)
     );
@@ -198,7 +199,17 @@ async function createDatabase({ dbPath, databaseUrl } = {}) {
       reactions_json TEXT DEFAULT '{}',
       is_deleted INTEGER DEFAULT 0,
       is_vanish INTEGER DEFAULT 0,
+      edited_at BIGINT,
       read_at BIGINT,
+      created_at BIGINT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS scheduled_messages (
+      id TEXT PRIMARY KEY,
+      conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+      sender_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      body TEXT NOT NULL,
+      scheduled_for BIGINT NOT NULL,
       created_at BIGINT NOT NULL
     );
 
@@ -241,6 +252,8 @@ async function createDatabase({ dbPath, databaseUrl } = {}) {
       ALTER TABLE conversations ADD COLUMN IF NOT EXISTS vanish_mode INTEGER DEFAULT 0;
       ALTER TABLE conversations ADD COLUMN IF NOT EXISTS request_state INTEGER DEFAULT 0;
       ALTER TABLE messages ADD COLUMN IF NOT EXISTS is_vanish INTEGER DEFAULT 0;
+      ALTER TABLE messages ADD COLUMN IF NOT EXISTS edited_at BIGINT;
+      ALTER TABLE conversation_members ADD COLUMN IF NOT EXISTS folder TEXT;
       ALTER TABLE media_files ADD COLUMN IF NOT EXISTS data BYTEA;
       ALTER TABLE media_files ADD COLUMN IF NOT EXISTS original_name TEXT DEFAULT '';
       ALTER TABLE conversation_members ADD COLUMN IF NOT EXISTS hidden INTEGER DEFAULT 0;
@@ -309,6 +322,13 @@ async function migrateSqliteColumns(db) {
   const msgCols = await db.all('PRAGMA table_info(messages)');
   if (!msgCols.some((c) => c.name === 'is_vanish')) {
     await db.exec('ALTER TABLE messages ADD COLUMN is_vanish INTEGER DEFAULT 0;');
+  }
+  if (!msgCols.some((c) => c.name === 'edited_at')) {
+    await db.exec('ALTER TABLE messages ADD COLUMN edited_at BIGINT;');
+  }
+  const memberFolderCols = await db.all('PRAGMA table_info(conversation_members)');
+  if (!memberFolderCols.some((c) => c.name === 'folder')) {
+    await db.exec('ALTER TABLE conversation_members ADD COLUMN folder TEXT;');
   }
   const mediaCols = await db.all('PRAGMA table_info(media_files)');
   if (!mediaCols.some((c) => c.name === 'data')) {
@@ -617,6 +637,7 @@ async function formatMessageRow(db, row) {
     reactions,
     isDeleted: Boolean(row.is_deleted),
     isVanish: Boolean(row.is_vanish),
+    editedAt: row.edited_at || null,
     readAt: row.read_at || null,
     createdAt: row.created_at
   };
