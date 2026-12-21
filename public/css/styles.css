@@ -2539,3 +2539,16 @@ textarea {
   border-color: var(--ig-accent);
   box-shadow: 0 0 0 2px rgba(0, 149, 246, 0.35);
 }
+
+/* ---------- Linkified message text ---------- */
+.msg-link {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-thickness: 1px;
+  font-weight: 600;
+  word-break: break-all;
+}
+.msg-link:hover {
+  opacity: 0.8;
+}

@@ -1,4 +1,5 @@
 import { api } from './api.js';
+import { splitLinks } from './linkify.mjs';
 import { VoiceRecorder, createVoicePlayerEl, formatDuration } from './audio.js';
 import { CallManager } from './call.js';
 
@@ -101,6 +102,27 @@ function formatDateDivider(ts) {
   if (d.toDateString() === today.toDateString()) return 'Today';
   if (d.toDateString() === yesterday.toDateString()) return 'Yesterday';
   return d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+}
+
+// Append message text with any URLs turned into safe, clickable <a> nodes.
+// Parts are built purely with createElement/createTextNode (never innerHTML),
+// so message content can never inject markup.
+function appendLinkified(container, text) {
+  for (const part of splitLinks(text)) {
+    if (part.type === 'url') {
+      const a = document.createElement('a');
+      a.className = 'msg-link';
+      a.href = part.href;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.textContent = part.value;
+      // Double-clicking a link should open it, not toggle a reaction.
+      a.addEventListener('dblclick', (e) => e.stopPropagation());
+      container.appendChild(a);
+    } else if (part.value) {
+      container.appendChild(document.createTextNode(part.value));
+    }
+  }
 }
 
 function previewText(msg) {
@@ -1255,7 +1277,7 @@ function renderMessages() {
       if (msg.body) {
         const cap = document.createElement('div');
         cap.className = 'msg-caption';
-        cap.textContent = msg.body;
+        appendLinkified(cap, msg.body);
         bubble.appendChild(cap);
       }
     } else if (msg.type === 'audio' && msg.media) {
@@ -1286,11 +1308,11 @@ function renderMessages() {
       if (msg.body) {
         const cap = document.createElement('div');
         cap.className = 'msg-caption';
-        cap.textContent = msg.body;
+        appendLinkified(cap, msg.body);
         bubble.appendChild(cap);
       }
     } else {
-      bubble.textContent = msg.body;
+      appendLinkified(bubble, msg.body);
     }
 
     if (!msg.isDeleted) {
