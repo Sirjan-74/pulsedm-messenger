@@ -429,6 +429,10 @@ function toPublicUser(row, onlineSet = null) {
     isBot: Boolean(row.is_bot),
     isOnline: Boolean(row.is_bot) || (onlineSet ? onlineSet.has(row.id) : false),
     lastSeenAt: presenceHidden ? null : row.last_seen_at,
+    // Privacy flags ride along EVERY user payload (login, avatar, /me, ...)
+    // so the client's state.user never loses them on a refresh.
+    isPrivate: Boolean(row.is_private),
+    readReceipts: row.read_receipts_enabled !== 0,
     showPresence: !presenceHidden
   };
 }

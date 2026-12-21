@@ -1738,6 +1738,37 @@ async function forwardToConversation(conv) {
   }
 }
 
+// Accent (avatar gradient) swatches — keep in sync with AVATAR_GRADIENTS in
+// src/security.js (PATCH /api/profile validates against that allowlist).
+const AVATAR_SWATCHES = [
+  'linear-gradient(135deg, #f09433, #e6683c, #dc2743, #cc2366, #bc1888)',
+  'linear-gradient(135deg, #833ab4, #fd1d1d, #fcb045)',
+  'linear-gradient(135deg, #405de6, #5851db, #833ab4, #c13584)',
+  'linear-gradient(135deg, #00c6ff, #0072ff)',
+  'linear-gradient(135deg, #11998e, #38ef7d)',
+  'linear-gradient(135deg, #fc466b, #3f5efb)',
+  'linear-gradient(135deg, #ff6a00, #ee0979)'
+];
+
+// Live "How others see you" card — reads the form fields so typing updates
+// the preview instantly (follower view of the current profile).
+function renderProfilePreview() {
+  if (!state.user) return;
+  renderAvatar(el('preview-avatar'), state.user, false);
+  el('preview-name').textContent = el('profile-display-name').value || state.user.displayName || '';
+  el('preview-handle').textContent = `@${state.user.username}`;
+  const bio = (el('profile-bio').value || '').trim();
+  el('preview-bio').textContent = bio || 'No bio yet.';
+  el('preview-private-badge').classList.toggle('hidden', !state.user.isPrivate);
+}
+
+function renderSwatchActive() {
+  const active = state.user?.avatarColor;
+  [...el('avatar-color-swatches').children].forEach((swatch, i) => {
+    swatch.classList.toggle('active', AVATAR_SWATCHES[i] === active);
+  });
+}
+
 function openProfileModal() {
   if (!state.user) return;
   renderAvatar(el('profile-modal-avatar'), state.user, false);
@@ -1746,6 +1777,8 @@ function openProfileModal() {
   el('privacy-private-cb').checked = Boolean(state.user.isPrivate);
   el('privacy-receipts-cb').checked = state.user.readReceipts !== false;
   el('privacy-presence-cb').checked = state.user.showPresence !== false;
+  renderProfilePreview();
+  renderSwatchActive();
   el('password-form').reset();
   el('profile-modal').classList.remove('hidden');
   loadBlockedUsersList();
@@ -1759,6 +1792,8 @@ async function loadProfileSocial() {
     const s = await api.getUserSocial(state.user.id);
     el('profile-followers-count').textContent = String(s.followersCount);
     el('profile-following-count').textContent = String(s.followingCount);
+    el('preview-followers').textContent = String(s.followersCount);
+    el('preview-following').textContent = String(s.followingCount);
     const rc = s.requestsCount || 0;
     el('profile-requests-count').textContent = String(rc);
     el('profile-requests-btn').classList.toggle('hidden', rc === 0);
@@ -2937,6 +2972,7 @@ function init() {
       state.user = data.user;
       renderAvatar(el('me-avatar'), state.user, false);
       renderAvatar(el('profile-modal-avatar'), state.user, false);
+      renderProfilePreview();
       showToast('Profile photo updated.');
     } catch (err) {
       showToast(err.message);
@@ -2960,6 +2996,7 @@ function init() {
     try {
       const data = await api.patchProfile({ [field]: value });
       state.user = data.user;
+      renderProfilePreview(); // live badge in the preview card
       showToast('Privacy setting saved.');
     } catch (err) {
       showToast(err.message);
@@ -2971,6 +3008,35 @@ function init() {
   el('privacy-private-cb').addEventListener('change', (e) => applyPrivacyFlag('isPrivate', e.target.checked, e.target));
   el('privacy-receipts-cb').addEventListener('change', (e) => applyPrivacyFlag('readReceipts', e.target.checked, e.target));
   el('privacy-presence-cb').addEventListener('change', (e) => applyPrivacyFlag('showPresence', e.target.checked, e.target));
+
+  // Live preview: typing name/bio updates the card instantly
+  el('profile-display-name').addEventListener('input', renderProfilePreview);
+  el('profile-bio').addEventListener('input', renderProfilePreview);
+
+  // Accent color swatches
+  const swatchWrap = el('avatar-color-swatches');
+  AVATAR_SWATCHES.forEach((gradient) => {
+    const swatch = document.createElement('button');
+    swatch.type = 'button';
+    swatch.className = 'color-swatch';
+    swatch.style.background = gradient;
+    swatch.title = 'Use this accent color';
+    swatch.addEventListener('click', async () => {
+      if (!state.user || state.user.avatarColor === gradient) return;
+      try {
+        const data = await api.patchProfile({ avatarColor: gradient });
+        state.user = data.user;
+        renderAvatar(el('me-avatar'), state.user, false);
+        renderAvatar(el('profile-modal-avatar'), state.user, false);
+        renderProfilePreview();
+        renderSwatchActive();
+        showToast('Accent color updated.');
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+    swatchWrap.appendChild(swatch);
+  });
   el('password-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
