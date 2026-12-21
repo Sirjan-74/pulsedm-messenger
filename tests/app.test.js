@@ -2328,3 +2328,81 @@ test('email OTP verification: account only created after the emailed code', asyn
     fs.rmSync(otpTmp, { recursive: true, force: true });
   }
 });
+
+test('privacy flags ride along every user payload; accent color is allowlisted', async () => {
+  // Fresh account.
+  const s = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'privuser', displayName: 'Priv User', email: 'priv@example.com', password: 'Password123!' }
+  });
+  assert.equal(s.res.status, 201);
+
+  // Login payload carries the privacy flags with their defaults.
+  const l1 = await apiReq('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'priv@example.com', password: 'Password123!' }
+  });
+  assert.equal(l1.res.status, 200);
+  assert.equal(l1.data.user.isPrivate, false, 'login payload has isPrivate');
+  assert.equal(l1.data.user.readReceipts, true, 'login payload has readReceipts');
+  assert.equal(l1.data.user.showPresence, true, 'login payload has showPresence');
+
+  // Flip the flags via PATCH.
+  const p = await apiReq('/api/profile', {
+    method: 'PATCH',
+    cookie: l1.cookie,
+    body: { isPrivate: true, readReceipts: false }
+  });
+  assert.equal(p.res.status, 200);
+  assert.equal(p.data.user.isPrivate, true);
+  assert.equal(p.data.user.readReceipts, false);
+
+  // Regression (the disappearing-tick bug): a fresh LOGIN must still see them.
+  const l2 = await apiReq('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'priv@example.com', password: 'Password123!' }
+  });
+  assert.equal(l2.data.user.isPrivate, true, 'login keeps isPrivate after PATCH');
+  assert.equal(l2.data.user.readReceipts, false, 'login keeps readReceipts after PATCH');
+
+  // Avatar upload responses must carry them too (other wipe path).
+  const avForm = new FormData();
+  avForm.append('avatar', new Blob([makeMinimalPngBuffer()], { type: 'image/png' }), 'me.png');
+  const av = await apiReq('/api/profile/avatar', {
+    method: 'POST',
+    cookie: l2.cookie,
+    body: avForm
+  });
+  assert.equal(av.res.status, 200);
+  assert.equal(av.data.user.isPrivate, true, 'avatar payload keeps isPrivate');
+  assert.equal(av.data.user.readReceipts, false, 'avatar payload keeps readReceipts');
+
+  // /me keeps them as well.
+  const me = await apiReq('/api/auth/me', { cookie: l2.cookie });
+  assert.equal(me.data.user.isPrivate, true);
+  assert.equal(me.data.user.readReceipts, false);
+
+  // Accent color: anything outside the gradient allowlist is rejected.
+  const badColor = await apiReq('/api/profile', {
+    method: 'PATCH',
+    cookie: l2.cookie,
+    body: { avatarColor: 'rainbow-clown' }
+  });
+  assert.equal(badColor.res.status, 400);
+
+  const validColor = 'linear-gradient(135deg, #00c6ff, #0072ff)';
+  const goodColor = await apiReq('/api/profile', {
+    method: 'PATCH',
+    cookie: l2.cookie,
+    body: { avatarColor: validColor }
+  });
+  assert.equal(goodColor.res.status, 200);
+  assert.equal(goodColor.data.user.avatarColor, validColor);
+
+  // Accent persists across sessions too.
+  const l3 = await apiReq('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'priv@example.com', password: 'Password123!' }
+  });
+  assert.equal(l3.data.user.avatarColor, validColor, 'accent persists through login');
+});

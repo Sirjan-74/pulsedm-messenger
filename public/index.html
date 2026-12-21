@@ -569,6 +569,33 @@
             </button>
           </div>
 
+          <!-- Live "how others see you" preview -->
+          <div class="profile-preview">
+            <p class="profile-section-label">How others see you</p>
+            <div class="profile-preview-card">
+              <div id="preview-avatar" class="avatar avatar-lg"></div>
+              <div class="profile-preview-meta">
+                <div class="profile-preview-head">
+                  <strong id="preview-name">—</strong>
+                  <span id="preview-private-badge" class="follow-badge hidden">🔒 Private</span>
+                </div>
+                <span id="preview-handle" class="muted-hint">@username</span>
+                <p id="preview-bio" class="profile-preview-bio muted-hint">No bio yet.</p>
+                <div class="profile-preview-stats">
+                  <span><strong id="preview-followers">0</strong> followers</span>
+                  <span><strong id="preview-following">0</strong> following</span>
+                </div>
+                <button class="btn-secondary btn-sm" type="button" disabled>Follow</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Accent (avatar gradient) color -->
+          <div class="profile-color-picker">
+            <p class="profile-section-label">Accent color</p>
+            <div id="avatar-color-swatches" class="color-swatches"></div>
+          </div>
+
           <form id="profile-form" class="modal-form">
             <label class="field">
               <span>Display Name</span>

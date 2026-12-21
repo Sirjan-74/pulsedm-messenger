@@ -223,6 +223,7 @@ module.exports = {
   inspectMediaBuffer,
   inspectFileBuffer,
   sanitizeFileName,
-  pickAvatarColor
+  pickAvatarColor,
+  AVATAR_GRADIENTS
 };
 

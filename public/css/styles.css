@@ -2464,3 +2464,78 @@ textarea {
   text-align: center;
   font-variant-numeric: tabular-nums;
 }
+
+/* ---------- Profile: "How others see you" preview ---------- */
+.profile-section-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  opacity: 0.65;
+  margin: 16px 0 8px;
+}
+.profile-preview-card {
+  display: flex;
+  gap: 14px;
+  padding: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.045);
+  align-items: flex-start;
+}
+.profile-preview-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-items: flex-start;
+}
+.profile-preview-head {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.profile-preview-head strong {
+  font-size: 15px;
+}
+.profile-preview-bio {
+  font-size: 13px;
+  margin: 2px 0;
+  word-break: break-word;
+  max-width: 100%;
+}
+.profile-preview-stats {
+  display: flex;
+  gap: 14px;
+  font-size: 12.5px;
+  opacity: 0.85;
+  margin: 2px 0 6px;
+}
+.profile-preview-stats strong {
+  font-weight: 700;
+}
+
+/* ---------- Profile: accent color swatches ---------- */
+.color-swatches {
+  display: flex;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+.color-swatch {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.12s ease;
+}
+.color-swatch:hover {
+  transform: scale(1.12);
+}
+.color-swatch.active {
+  border-color: var(--ig-accent);
+  box-shadow: 0 0 0 2px rgba(0, 149, 246, 0.35);
+}

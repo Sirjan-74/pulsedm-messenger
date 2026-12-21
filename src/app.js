@@ -34,7 +34,8 @@ const {
   inspectMediaBuffer,
   inspectFileBuffer,
   sanitizeFileName,
-  pickAvatarColor
+  pickAvatarColor,
+  AVATAR_GRADIENTS
 } = require('./security');
 const { sendWelcomeFromBot, scheduleBotReply } = require('./bot');
 const { resolveSmtpConfig, createMailer, sendVerificationEmail } = require('./mail');
@@ -849,6 +850,15 @@ async function createApp(options = {}) {
         sets.push(`${column} = ?`);
         params.push(req.body[key] ? 1 : 0);
       }
+    }
+
+    // Accent (avatar gradient) color: allowlist only.
+    if (req.body.avatarColor !== undefined) {
+      if (typeof req.body.avatarColor !== 'string' || !AVATAR_GRADIENTS.includes(req.body.avatarColor)) {
+        return res.status(400).json({ error: 'Invalid avatar color.' });
+      }
+      sets.push('avatar_color = ?');
+      params.push(req.body.avatarColor);
     }
 
     params.push(req.user.id);
