@@ -333,7 +333,7 @@ async function createApp(options = {}) {
       : { blockedByMe: false, blockedMe: false, anyBlocked: false };
 
     const myMember = await db.get(
-      'SELECT muted, pinned, archived FROM conversation_members WHERE conversation_id = ? AND user_id = ?',
+      'SELECT muted, pinned, archived, folder FROM conversation_members WHERE conversation_id = ? AND user_id = ?',
       conv.id,
       currentUserId
     );
@@ -344,6 +344,7 @@ async function createApp(options = {}) {
       pinnedForMe: Boolean(myMember?.pinned),
       archivedForMe: Boolean(myMember?.archived),
       mutedForMe: Boolean(myMember?.muted),
+      folderForMe: myMember?.folder || null,
       isGroup: Boolean(conv.is_group),
       title: conv.is_group ? (conv.title || 'Group Chat') : (otherUser?.displayName || 'Chat'),
       vanishMode: Boolean(conv.vanish_mode),
@@ -2019,6 +2020,145 @@ async function createApp(options = {}) {
     return res.json({ ok: true, theme: stored });
   }));
 
+  // ---- Per-user chat folders (All / Friends / Work view filters) ----
+  const CHAT_FOLDERS = ['friends', 'work'];
+  app.patch('/api/conversations/:id/folder', requireAuth, asyncHandler(async (req, res) => {
+    const conv = await db.get('SELECT * FROM conversations WHERE id = ?', req.params.id);
+    if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
+    if (!(await isConversationParticipant(db, conv, req.user.id))) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
+    const folder = req.body?.folder ?? null;
+    if (folder !== null && !CHAT_FOLDERS.includes(folder)) {
+      return res.status(400).json({ error: 'Unknown folder.' });
+    }
+    // Only MY membership row changes — the peer's folder is untouched.
+    const result = await db.run(
+      'UPDATE conversation_members SET folder = ? WHERE conversation_id = ? AND user_id = ?',
+      folder,
+      conv.id,
+      req.user.id
+    );
+    if (result.changes === 0) {
+      return res.status(404).json({ error: 'Membership not found.' });
+    }
+    return res.json({ folder });
+  }));
+
+  // ---- Edit message (own messages, 15-minute window) ----
+  const EDIT_WINDOW_MS = 15 * 60 * 1000;
+  app.patch('/api/messages/:id', requireAuth, asyncHandler(async (req, res) => {
+    const msg = await db.get('SELECT * FROM messages WHERE id = ?', req.params.id);
+    if (!msg || msg.is_deleted) {
+      return res.status(404).json({ error: 'Message not found.' });
+    }
+    if (msg.sender_id !== req.user.id) {
+      return res.status(403).json({ error: 'You can only edit your own messages.' });
+    }
+    if (Date.now() - msg.created_at > EDIT_WINDOW_MS) {
+      return res.status(400).json({ error: 'Messages can only be edited within 15 minutes.' });
+    }
+    const newBody = typeof req.body?.body === 'string' ? req.body.body.trim() : '';
+    if (msg.type === 'text') {
+      if (!newBody) {
+        return res.status(400).json({ error: 'Message text cannot be empty.' });
+      }
+      if (newBody.length > 2000) {
+        return res.status(400).json({ error: 'Message text must be 2000 characters or fewer.' });
+      }
+    } else if (msg.type === 'image' || msg.type === 'file') {
+      if (newBody.length > 1000) {
+        return res.status(400).json({ error: 'Caption must be 1000 characters or fewer.' });
+      }
+    } else {
+      return res.status(400).json({ error: 'This message cannot be edited.' });
+    }
+    await db.run('UPDATE messages SET body = ?, edited_at = ? WHERE id = ?', newBody, Date.now(), msg.id);
+    const updated = await db.get('SELECT * FROM messages WHERE id = ?', msg.id);
+    const formatted = await formatMessageRow(db, updated);
+    await emitToConversation(msg.conversation_id, {
+      type: 'message:edited',
+      message: formatted
+    });
+    return res.json({ message: formatted });
+  }));
+
+  // ---- Scheduled messages (text-only; sender sees the pending ghost) ----
+  app.post('/api/conversations/:id/schedule', requireAuth, asyncHandler(async (req, res) => {
+    const conv = await db.get('SELECT * FROM conversations WHERE id = ?', req.params.id);
+    if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
+    if (!(await isConversationParticipant(db, conv, req.user.id))) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
+    if (!conv.is_group) {
+      const peerId = conv.user1_id === req.user.id ? conv.user2_id : conv.user1_id;
+      if ((await getBlockState(db, req.user.id, peerId)).anyBlocked) {
+        return res.status(403).json({ error: 'Messaging is disabled because one of you has blocked the other.' });
+      }
+      if ((conv.request_state || REQUEST_NONE) !== REQUEST_NONE) {
+        return res.status(400).json({ error: 'Cannot schedule messages inside a message request.' });
+      }
+    }
+    const body = typeof req.body?.body === 'string' ? req.body.body.trim() : '';
+    if (!body) {
+      return res.status(400).json({ error: 'Message text cannot be empty.' });
+    }
+    if (body.length > 2000) {
+      return res.status(400).json({ error: 'Message text must be 2000 characters or fewer.' });
+    }
+    const scheduledFor = Number(req.body?.scheduledFor);
+    if (!Number.isFinite(scheduledFor)) {
+      return res.status(400).json({ error: 'scheduledFor must be a timestamp.' });
+    }
+    const now = Date.now();
+    if (scheduledFor <= now) {
+      return res.status(400).json({ error: 'Scheduled time must be in the future.' });
+    }
+    if (scheduledFor > now + 30 * 24 * 60 * 60 * 1000) {
+      return res.status(400).json({ error: 'Scheduled time must be within the next 30 days.' });
+    }
+    const id = crypto.randomUUID();
+    const ts = Math.round(scheduledFor);
+    await db.run(
+      'INSERT INTO scheduled_messages (id, conversation_id, sender_id, body, scheduled_for, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      id, conv.id, req.user.id, body, ts, now
+    );
+    return res.status(201).json({
+      scheduled: { id, conversationId: conv.id, body, scheduledFor: ts, createdAt: now }
+    });
+  }));
+
+  app.get('/api/conversations/:id/scheduled', requireAuth, asyncHandler(async (req, res) => {
+    const conv = await db.get('SELECT * FROM conversations WHERE id = ?', req.params.id);
+    if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
+    if (!(await isConversationParticipant(db, conv, req.user.id))) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
+    const rows = await db.all(
+      'SELECT * FROM scheduled_messages WHERE conversation_id = ? AND sender_id = ? ORDER BY scheduled_for ASC',
+      conv.id,
+      req.user.id
+    );
+    return res.json({
+      items: rows.map((r) => ({
+        id: r.id,
+        conversationId: r.conversation_id,
+        body: r.body,
+        scheduledFor: r.scheduled_for,
+        createdAt: r.created_at
+      }))
+    });
+  }));
+
+  app.delete('/api/scheduled/:id', requireAuth, asyncHandler(async (req, res) => {
+    const row = await db.get('SELECT * FROM scheduled_messages WHERE id = ?', req.params.id);
+    if (!row || row.sender_id !== req.user.id) {
+      return res.status(404).json({ error: 'Scheduled message not found.' });
+    }
+    await db.run('DELETE FROM scheduled_messages WHERE id = ?', row.id);
+    return res.json({ ok: true });
+  }));
+
   app.get('/api/conversations/:id/media', requireAuth, asyncHandler(async (req, res) => {
     const conv = await db.get('SELECT * FROM conversations WHERE id = ?', req.params.id);
     if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
@@ -2608,7 +2748,77 @@ async function createApp(options = {}) {
     });
   });
 
+  // ---- Scheduler: deliver due scheduled messages ----
+  // Claim-by-delete first so overlapping ticks can never double-send.
+  const schedulerIntervalMs = Number(options.schedulerIntervalMs) || 15000;
+  const schedulerTimer = setInterval(() => {
+    flushScheduledMessages().catch((err) => console.error('scheduler error:', err.message));
+  }, schedulerIntervalMs);
+  if (typeof schedulerTimer.unref === 'function') schedulerTimer.unref();
+
+  async function flushScheduledMessages() {
+    const due = await db.all('SELECT * FROM scheduled_messages WHERE scheduled_for <= ?', Date.now());
+    for (const row of due) {
+      const claimed = await db.run('DELETE FROM scheduled_messages WHERE id = ?', row.id);
+      if (!claimed.changes) continue;
+      const conv = await db.get('SELECT * FROM conversations WHERE id = ?', row.conversation_id);
+      if (!conv) continue;
+      if (!(await isConversationParticipant(db, conv, row.sender_id))) continue;
+      if (!conv.is_group) {
+        const peerId = conv.user1_id === row.sender_id ? conv.user2_id : conv.user1_id;
+        if ((await getBlockState(db, row.sender_id, peerId)).anyBlocked) continue;
+      }
+
+      const msgId = crypto.randomUUID();
+      const now = Date.now();
+      const isVanish = conv.vanish_mode ? 1 : 0;
+      await db.run(
+        `INSERT INTO messages (id, conversation_id, sender_id, type, body, media_id, reply_to_id, is_vanish, created_at)
+         VALUES (?, ?, ?, 'text', ?, NULL, NULL, ?, ?)`,
+        msgId, conv.id, row.sender_id, row.body, isVanish, now
+      );
+      await db.run('UPDATE conversations SET updated_at = ? WHERE id = ?', now, conv.id);
+      // A delivered message revokes other members' "delete chat for me" hiding.
+      await db.run(
+        'UPDATE conversation_members SET hidden = 0 WHERE conversation_id = ? AND user_id != ?',
+        conv.id, row.sender_id
+      );
+
+      const insertedRow = await db.get('SELECT * FROM messages WHERE id = ?', msgId);
+      const formatted = await formatMessageRow(db, insertedRow);
+      const requestPendingForPeer = !conv.is_group && (conv.request_state || REQUEST_NONE) === REQUEST_PENDING;
+      await emitToConversation(conv.id, {
+        type: 'message:new',
+        message: formatted,
+        requestPending: requestPendingForPeer
+      });
+      pushMessageNotification(conv, formatted, requestPendingForPeer).catch(() => {});
+      emitToUser(row.sender_id, {
+        type: 'scheduled:sent',
+        scheduledId: row.id,
+        conversationId: conv.id
+      });
+
+      if (!conv.is_group) {
+        const peerId = conv.user1_id === row.sender_id ? conv.user2_id : conv.user1_id;
+        const peer = await db.get('SELECT id, is_bot FROM users WHERE id = ?', peerId);
+        if (peer && peer.is_bot) {
+          scheduleBotReply({
+            db,
+            uploadDir,
+            conversation: conv,
+            incomingMessage: formatted,
+            recipientUserId: row.sender_id,
+            botUserId: peer.id,
+            emitToUser
+          });
+        }
+      }
+    }
+  }
+
   async function close() {
+    clearInterval(schedulerTimer);
     for (const sockets of userSockets.values()) {
       for (const ws of sockets) ws.close();
     }

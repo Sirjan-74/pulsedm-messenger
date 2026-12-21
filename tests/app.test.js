@@ -87,7 +87,8 @@ before(async () => {
     secretFilePath: path.join(tmpDir, '.secret'),
     databaseUrl: '',
     disableRateLimit: true,
-    pushLib: pushLibStub
+    pushLib: pushLibStub,
+    schedulerIntervalMs: 150 // fast scheduled-message delivery for suite 27
   });
   await new Promise((resolve) => {
     appCtx.server.listen(0, '127.0.0.1', resolve);
@@ -2462,4 +2463,292 @@ test('linkify: URLs become safe clickable parts; non-http schemes never match', 
   assert.equal(served.res.status, 200);
   const ct = served.res.headers.get('content-type') || '';
   assert.ok(/javascript|ecmascript/.test(ct), `JS content-type, got: ${ct}`);
+});
+
+test('edit message: author-only, 15-minute window, edited flag broadcast', async () => {
+  // Two fresh participants.
+  const a = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'editor_a', displayName: 'Editor A', email: 'editora@example.com', password: 'Password123!' }
+  });
+  const b = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'editor_b', displayName: 'Editor B', email: 'editorb@example.com', password: 'Password123!' }
+  });
+  assert.equal(a.res.status, 201);
+  assert.equal(b.res.status, 201);
+
+  const dm = await apiReq('/api/conversations', {
+    method: 'POST',
+    cookie: a.cookie,
+    body: { userId: b.data.user.id }
+  });
+  const convId = dm.data.conversation.id;
+
+  const sent = await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: a.cookie,
+    body: { type: 'text', body: 'original text' }
+  });
+  assert.equal(sent.res.status, 201);
+  const msgId = sent.data.message.id;
+
+  // Bob listens for the edit broadcast.
+  const bobEvents = [];
+  const bobWs = new WebSocket(wsUrl, { headers: { Cookie: b.cookie } });
+  await new Promise((r) => bobWs.on('open', r));
+  bobWs.on('message', (raw) => bobEvents.push(JSON.parse(raw.toString('utf8'))));
+  await new Promise((r) => setTimeout(r, 50));
+
+  // Author edits successfully.
+  const edited = await apiReq(`/api/messages/${msgId}`, {
+    method: 'PATCH',
+    cookie: a.cookie,
+    body: { body: 'original text (fixed typo)' }
+  });
+  assert.equal(edited.res.status, 200);
+  assert.equal(edited.data.message.body, 'original text (fixed typo)');
+  assert.ok(edited.data.message.editedAt, 'editedAt set');
+
+  // The peer receives message:edited in real time.
+  await new Promise((r) => setTimeout(r, 150));
+  const editEvent = bobEvents.find((e) => e.type === 'message:edited');
+  assert.ok(editEvent, 'peer got message:edited');
+  assert.equal(editEvent.message.body, 'original text (fixed typo)');
+
+  // Persisted for everyone on refetch.
+  const after = await apiReq(`/api/conversations/${convId}/messages`, { cookie: b.cookie });
+  const shown = after.data.messages.find((m) => m.id === msgId);
+  assert.equal(shown.body, 'original text (fixed typo)');
+  assert.ok(shown.editedAt, 'editedAt visible to peer');
+
+  // The other participant cannot edit someone else's message.
+  const notMine = await apiReq(`/api/messages/${msgId}`, {
+    method: 'PATCH',
+    cookie: b.cookie,
+    body: { body: 'hijacked' }
+  });
+  assert.equal(notMine.res.status, 403);
+
+  // Empty and oversized bodies are rejected.
+  const empty = await apiReq(`/api/messages/${msgId}`, {
+    method: 'PATCH',
+    cookie: a.cookie,
+    body: { body: '   ' }
+  });
+  assert.equal(empty.res.status, 400);
+  const huge = await apiReq(`/api/messages/${msgId}`, {
+    method: 'PATCH',
+    cookie: a.cookie,
+    body: { body: 'x'.repeat(2001) }
+  });
+  assert.equal(huge.res.status, 400);
+
+  // Messages older than 15 minutes can no longer be edited.
+  await appCtx.db.run(
+    'UPDATE messages SET created_at = ? WHERE id = ?',
+    Date.now() - 16 * 60 * 1000,
+    msgId
+  );
+  const tooOld = await apiReq(`/api/messages/${msgId}`, {
+    method: 'PATCH',
+    cookie: a.cookie,
+    body: { body: 'late edit' }
+  });
+  assert.equal(tooOld.res.status, 400);
+
+  // Unsent messages cannot be edited.
+  await appCtx.db.run(
+    'UPDATE messages SET created_at = ?, is_deleted = 0 WHERE id = ?',
+    Date.now(),
+    msgId
+  );
+  const unsent = await apiReq(`/api/messages/${msgId}`, { method: 'DELETE', cookie: a.cookie });
+  assert.equal(unsent.res.status, 200);
+  const editGone = await apiReq(`/api/messages/${msgId}`, {
+    method: 'PATCH',
+    cookie: a.cookie,
+    body: { body: 'necro' }
+  });
+  assert.equal(editGone.res.status, 404);
+
+  // Media captions are editable too (within the window).
+  const imgForm = new FormData();
+  imgForm.append('type', 'image');
+  imgForm.append('body', 'old caption');
+  imgForm.append('file', new Blob([makeMinimalPngBuffer()], { type: 'image/png' }), 'cap.png');
+  const img = await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: a.cookie,
+    body: imgForm
+  });
+  assert.equal(img.res.status, 201);
+  const capEdit = await apiReq(`/api/messages/${img.data.message.id}`, {
+    method: 'PATCH',
+    cookie: a.cookie,
+    body: { body: 'new caption' }
+  });
+  assert.equal(capEdit.res.status, 200);
+  assert.equal(capEdit.data.message.body, 'new caption');
+
+  bobWs.close();
+});
+
+test('chat folders and scheduled messages (list, cancel, fire, guards)', async () => {
+  // ---------- Folders ----------
+  const a = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'folder_a', displayName: 'Folder A', email: 'foldera@example.com', password: 'Password123!' }
+  });
+  const b = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'folder_b', displayName: 'Folder B', email: 'folderb@example.com', password: 'Password123!' }
+  });
+  const c = await apiReq('/api/auth/signup', {
+    method: 'POST',
+    body: { username: 'folder_c', displayName: 'Folder C', email: 'folderc@example.com', password: 'Password123!' }
+  });
+
+  const dm = await apiReq('/api/conversations', {
+    method: 'POST',
+    cookie: a.cookie,
+    body: { userId: b.data.user.id }
+  });
+  const convId = dm.data.conversation.id;
+
+  // Stranger DMs start as pending requests; B replies to auto-accept so the
+  // conversation appears in BOTH inboxes (needed for the assertions below).
+  const accept = await apiReq(`/api/conversations/${convId}/messages`, {
+    method: 'POST',
+    cookie: b.cookie,
+    body: { type: 'text', body: 'hey there' }
+  });
+  assert.equal(accept.res.status, 201);
+
+  const setFriends = await apiReq(`/api/conversations/${convId}/folder`, {
+    method: 'PATCH',
+    cookie: a.cookie,
+    body: { folder: 'friends' }
+  });
+  assert.equal(setFriends.res.status, 200);
+  assert.equal(setFriends.data.folder, 'friends');
+
+  // Summary exposes folderForMe — only for the owner of that membership row.
+  const aList = await apiReq('/api/conversations', { cookie: a.cookie });
+  const aConv = aList.data.conversations.find((x) => x.id === convId);
+  assert.equal(aConv.folderForMe, 'friends');
+  const bList = await apiReq('/api/conversations', { cookie: b.cookie });
+  const bConv = bList.data.conversations.find((x) => x.id === convId);
+  assert.equal(bConv.folderForMe, null, "peer's folder untouched");
+
+  // Clearing back to null works; unknown folders and strangers are rejected.
+  const cleared = await apiReq(`/api/conversations/${convId}/folder`, {
+    method: 'PATCH',
+    cookie: a.cookie,
+    body: { folder: null }
+  });
+  assert.equal(cleared.data.folder, null);
+  const badFolder = await apiReq(`/api/conversations/${convId}/folder`, {
+    method: 'PATCH',
+    cookie: a.cookie,
+    body: { folder: 'hack' }
+  });
+  assert.equal(badFolder.res.status, 400);
+  const stranger = await apiReq(`/api/conversations/${convId}/folder`, {
+    method: 'PATCH',
+    cookie: c.cookie,
+    body: { folder: 'work' }
+  });
+  assert.equal(stranger.res.status, 403);
+
+  // ---------- Scheduled messages ----------
+  const inOneHour = Date.now() + 60 * 60 * 1000;
+  const sched = await apiReq(`/api/conversations/${convId}/schedule`, {
+    method: 'POST',
+    cookie: a.cookie,
+    body: { body: 'breakfast at8', scheduledFor: inOneHour }
+  });
+  assert.equal(sched.res.status, 201);
+  assert.ok(sched.data.scheduled.id);
+
+  // Pending schedule is listed for the sender only.
+  const aSched = await apiReq(`/api/conversations/${convId}/scheduled`, { cookie: a.cookie });
+  assert.equal(aSched.data.items.length, 1);
+  const bSched = await apiReq(`/api/conversations/${convId}/scheduled`, { cookie: b.cookie });
+  assert.equal(bSched.data.items.length, 0, 'peer cannot see pending schedules');
+
+  // Guards: past time rejected; only the owner can cancel.
+  const past = await apiReq(`/api/conversations/${convId}/schedule`, {
+    method: 'POST',
+    cookie: a.cookie,
+    body: { body: 'yesterday', scheduledFor: Date.now() - 1000 }
+  });
+  assert.equal(past.res.status, 400);
+  const cancelByOther = await apiReq(`/api/scheduled/${sched.data.scheduled.id}`, {
+    method: 'DELETE',
+    cookie: b.cookie
+  });
+  assert.equal(cancelByOther.res.status, 404);
+  const cancel = await apiReq(`/api/scheduled/${sched.data.scheduled.id}`, {
+    method: 'DELETE',
+    cookie: a.cookie
+  });
+  assert.equal(cancel.res.status, 200);
+  const afterCancel = await apiReq(`/api/conversations/${convId}/scheduled`, { cookie: a.cookie });
+  assert.equal(afterCancel.data.items.length, 0);
+
+  // Scheduling into a pending message request is refused.
+  const pendingDm = await apiReq('/api/conversations', {
+    method: 'POST',
+    cookie: c.cookie,
+    body: { userId: a.data.user.id }
+  });
+  const pendingId = pendingDm.data.conversation.id;
+  assert.equal(pendingDm.data.conversation.requestState, 1);
+  const intoPending = await apiReq(`/api/conversations/${pendingId}/schedule`, {
+    method: 'POST',
+    cookie: c.cookie,
+    body: { body: 'sneaky', scheduledFor: Date.now() + 60000 }
+  });
+  assert.equal(intoPending.res.status, 400);
+
+  // ---------- Delivery: a due schedule fires into a real message ----------
+  const bobEvents = [];
+  const bobWs = new WebSocket(wsUrl, { headers: { Cookie: b.cookie } });
+  await new Promise((r) => bobWs.on('open', r));
+  bobWs.on('message', (raw) => bobEvents.push(JSON.parse(raw.toString('utf8'))));
+  const aliceEvents = [];
+  const aliceWs = new WebSocket(wsUrl, { headers: { Cookie: a.cookie } });
+  await new Promise((r) => aliceWs.on('open', r));
+  aliceWs.on('message', (raw) => aliceEvents.push(JSON.parse(raw.toString('utf8'))));
+  await new Promise((r) => setTimeout(r, 50));
+
+  const fire = await apiReq(`/api/conversations/${convId}/schedule`, {
+    method: 'POST',
+    cookie: a.cookie,
+    body: { body: 'coming in hot', scheduledFor: Date.now() + 250 }
+  });
+  assert.equal(fire.res.status, 201);
+
+  // Scheduler (150ms interval) should deliver it shortly.
+  let delivered = null;
+  for (let i = 0; i < 40 && !delivered; i += 1) {
+    await new Promise((r) => setTimeout(r, 100));
+    const msgs = await apiReq(`/api/conversations/${convId}/messages`, { cookie: b.cookie });
+    delivered = msgs.data.messages.find((m) => m.body === 'coming in hot');
+  }
+  assert.ok(delivered, 'scheduled message delivered');
+  assert.equal(delivered.senderId, a.data.user.id);
+
+  await new Promise((r) => setTimeout(r, 200));
+  const gotNew = bobEvents.find((e) => e.type === 'message:new' && e.message?.body === 'coming in hot');
+  assert.ok(gotNew, 'peer received message:new for the scheduled message');
+  const gotSent = aliceEvents.find((e) => e.type === 'scheduled:sent');
+  assert.ok(gotSent, 'sender received scheduled:sent cleanup');
+
+  const schedAfter = await apiReq(`/api/conversations/${convId}/scheduled`, { cookie: a.cookie });
+  assert.equal(schedAfter.data.items.length, 0, 'fired schedule removed from the queue');
+
+  bobWs.close();
+  aliceWs.close();
 });

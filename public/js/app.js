@@ -20,6 +20,9 @@ const state = {
   forwardMsg: null,
   requests: [],
   inboxTab: 'chats', // 'chats' | 'requests'
+  folderTab: 'all', // 'all' | 'friends' | 'work' | 'muted'
+  editingMsg: null,
+  scheduledByConv: new Map(),
   activeConvId: null,
   messagesByConv: new Map(),
   replyTo: null,
@@ -122,6 +125,51 @@ function appendLinkified(container, text) {
     } else if (part.value) {
       container.appendChild(document.createTextNode(part.value));
     }
+  }
+}
+
+// ---- Edit message mode ----
+function startEditMessage(msg) {
+  state.editingMsg = msg;
+  el('edit-banner').classList.remove('hidden');
+  el('message-input').value = msg.body;
+  el('message-input').focus();
+  el('message-input').dispatchEvent(new Event('input'));
+}
+
+function cancelEditMessage() {
+  if (!state.editingMsg) return;
+  state.editingMsg = null;
+  el('edit-banner').classList.add('hidden');
+  el('message-input').value = '';
+  el('message-input').dispatchEvent(new Event('input'));
+}
+
+// ---- Reply-jump: scroll to the quoted original message ----
+function jumpToMessage(messageId) {
+  const target = document.querySelector(`[data-msg-id="${messageId}"]`);
+  if (!target) {
+    showToast('Original message is not loaded in this view.');
+    return;
+  }
+  target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  target.classList.remove('msg-flash');
+  void target.offsetWidth; // restart the animation
+  target.classList.add('msg-flash');
+  setTimeout(() => target.classList.remove('msg-flash'), 1800);
+}
+
+// ---- Scheduled messages (sender-side ghosts) ----
+async function fetchScheduled(convId) {
+  if (!convId) {
+    state.scheduledByConv.set(null, []);
+    return;
+  }
+  try {
+    const data = await api.getScheduled(convId);
+    state.scheduledByConv.set(convId, data.items || []);
+  } catch {
+    state.scheduledByConv.set(convId, []);
   }
 }
 
@@ -305,6 +353,18 @@ async function handleWsEvent(ev) {
         if (state.activeConvId === ev.conversationId) renderMessages();
       }
     }
+  } else if (ev.type === 'message:edited') {
+    const list = state.messagesByConv.get(ev.message?.conversationId);
+    if (list && ev.message) {
+      const i = list.findIndex((m) => m.id === ev.message.id);
+      if (i !== -1) {
+        list[i] = ev.message;
+        if (state.activeConvId === ev.message.conversationId) renderMessages();
+      }
+    }
+  } else if (ev.type === 'scheduled:sent') {
+    state.scheduledByConv.delete(ev.scheduledId);
+    if (state.activeConvId === ev.conversationId) renderMessages();
   } else if (ev.type === 'message:deleted') {
     const list = state.messagesByConv.get(ev.conversationId);
     if (list) {
@@ -624,12 +684,14 @@ function switchInboxTab(tab) {
   el('inbox-tab-requests').setAttribute('aria-selected', String(!isChats));
   el('conversation-list').classList.toggle('hidden', !isChats);
   el('requests-list').classList.toggle('hidden', isChats);
+  el('folder-tabs').classList.toggle('hidden', !isChats);
   if (!isChats) loadRequests();
 }
 
 function closeActiveToEmpty() {
   state.activeConvId = null;
   state.replyTo = null;
+  cancelEditMessage();
   el('chat-active').classList.add('hidden');
   el('chat-empty').classList.remove('hidden');
   el('chat-view').classList.remove('mobile-chat-open');
@@ -834,6 +896,13 @@ function renderConversationList() {
     return searchable.includes(query);
   });
 
+  // Folder tabs: All / Friends / Work (assigned) / Muted (derived filter).
+  const folderFiltered = filtered.filter((c) => {
+    if (state.folderTab === 'all') return true;
+    if (state.folderTab === 'muted') return Boolean(c.mutedForMe);
+    return (c.folderForMe || null) === state.folderTab;
+  });
+
   // Entry point into the Archived view (hidden while searching).
   if (state.archivedCount > 0 && !query) {
     const entry = document.createElement('button');
@@ -859,16 +928,20 @@ function renderConversationList() {
     listEl.appendChild(entry);
   }
 
-  if (filtered.length === 0) {
+  if (folderFiltered.length === 0) {
     const empty = document.createElement('p');
     empty.className = 'muted-hint';
     empty.style.padding = '12px';
-    empty.textContent = query ? 'No matching chats. Select a user above to start one.' : 'No conversations yet. Click the compose icon to start chatting!';
+    empty.textContent = query
+      ? 'No matching chats. Select a user above to start one.'
+      : state.folderTab !== 'all'
+        ? 'No chats in this folder.'
+        : 'No conversations yet. Click the compose icon to start chatting!';
     listEl.appendChild(empty);
     return;
   }
 
-  for (const conv of filtered) {
+  for (const conv of folderFiltered) {
     const disp = getConvDisplay(conv);
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -1093,8 +1166,12 @@ async function openConversation(convId) {
   el('typing-indicator').classList.toggle('hidden', !state.peerTyping.get(convId));
 
   try {
+    if (state.editingMsg && state.editingMsg.conversationId !== convId) {
+      cancelEditMessage();
+    }
     const data = await api.getMessages(convId);
     state.messagesByConv.set(convId, data.messages || []);
+    await fetchScheduled(convId);
     renderMessages();
     scrollMessagesToBottom();
     if (state.infoDrawerOpen) {
@@ -1251,11 +1328,19 @@ function renderMessages() {
             ? '📎 File'
             : msg.replyTo.body;
       quote.textContent = `Replying to ${msg.replyTo.senderDisplayName}: ${qBody}`;
+      quote.classList.add('msg-reply-jump');
+      quote.title = 'Jump to the original message';
+      quote.addEventListener('click', (e) => {
+        e.stopPropagation();
+        jumpToMessage(msg.replyTo.id);
+      });
+      quote.addEventListener('dblclick', (e) => e.stopPropagation());
       row.appendChild(quote);
     }
 
     const line = document.createElement('div');
     line.className = 'msg-line';
+    line.dataset.msgId = msg.id;
 
     const bubble = document.createElement('div');
     bubble.className = 'msg-bubble';
@@ -1315,6 +1400,13 @@ function renderMessages() {
       appendLinkified(bubble, msg.body);
     }
 
+    if (msg.editedAt && !msg.isDeleted) {
+      const editedTag = document.createElement('span');
+      editedTag.className = 'msg-edited';
+      editedTag.textContent = '(edited)';
+      bubble.appendChild(editedTag);
+    }
+
     if (!msg.isDeleted) {
       bubble.addEventListener('dblclick', () => toggleReaction(msg.id, '❤️'));
     }
@@ -1354,6 +1446,22 @@ function renderMessages() {
       });
 
       actions.append(reactBtn, replyBtn, fwdBtn);
+
+      // Edit: own non-audio messages within the 15-minute window.
+      const canEdit = isOut && msg.type !== 'audio' &&
+        Date.now() - (msg.createdAt || 0) <= 15 * 60 * 1000;
+      if (canEdit) {
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'msg-act-btn';
+        editBtn.title = 'Edit';
+        editBtn.textContent = '✏️';
+        editBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          startEditMessage(msg);
+        });
+        actions.appendChild(editBtn);
+      }
 
       if (isOut) {
         const delBtn = document.createElement('button');
@@ -1398,6 +1506,54 @@ function renderMessages() {
 
     listEl.appendChild(row);
   });
+
+  // Scheduled-message ghosts (visible to the sender only).
+  const scheduled = state.scheduledByConv.get(state.activeConvId) || [];
+  for (const sched of scheduled) {
+    const gRow = document.createElement('div');
+    gRow.className = 'msg-row out scheduled-ghost';
+
+    const gWrap = document.createElement('div');
+    gWrap.className = 'msg-line';
+
+    const gBubble = document.createElement('div');
+    gBubble.className = 'msg-bubble ghost-bubble';
+
+    const gBody = document.createElement('div');
+    gBody.className = 'ghost-body';
+    gBody.textContent = `🕐 ${sched.body}`;
+
+    const gMeta = document.createElement('div');
+    gMeta.className = 'ghost-meta';
+    const when = new Date(sched.scheduledFor);
+    gMeta.textContent = `Scheduled · ${when.toLocaleString([], {
+      month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'
+    })}`;
+
+    const gCancel = document.createElement('button');
+    gCancel.type = 'button';
+    gCancel.className = 'btn-secondary btn-sm ghost-cancel';
+    gCancel.textContent = 'Cancel';
+    gCancel.addEventListener('click', async () => {
+      try {
+        await api.cancelScheduled(sched.id);
+        const list = state.scheduledByConv.get(sched.conversationId) || [];
+        state.scheduledByConv.set(
+          sched.conversationId,
+          list.filter((x) => x.id !== sched.id)
+        );
+        renderMessages();
+        showToast('Scheduled message cancelled.');
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    gBubble.append(gBody, gMeta, gCancel);
+    gWrap.appendChild(gBubble);
+    gRow.appendChild(gWrap);
+    listEl.appendChild(gRow);
+  }
 }
 
 function toggleInlinePicker(container, messageId) {
@@ -1512,6 +1668,22 @@ async function handleSendSubmit(e) {
 
   const text = el('message-input').value.trim();
   const replyToId = state.replyTo?.id || null;
+
+  // Edit mode: the composer edits the original message instead of sending.
+  if (state.editingMsg) {
+    if (!text) return;
+    try {
+      el('send-btn').disabled = true;
+      await api.editMessage(state.editingMsg.id, text);
+      cancelEditMessage();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      el('send-btn').disabled = false;
+      updateComposerButtons();
+    }
+    return;
+  }
 
   try {
     if (state.stagedMedia) {
@@ -2272,6 +2444,7 @@ function populateInfoDrawer(conv) {
 
   el('chat-search-input').value = '';
   el('chat-search-results').innerHTML = '';
+  el('chat-folder-select').value = conv.folderForMe || '';
 
   const membersSec = el('info-members-section');
   const membersList = el('info-members-list');
@@ -2678,6 +2851,94 @@ function init() {
   // Inbox tabs (Chats / Message Requests)
   el('inbox-tab-chats').addEventListener('click', () => switchInboxTab('chats'));
   el('inbox-tab-requests').addEventListener('click', () => switchInboxTab('requests'));
+
+  // Folder chips (All / Friends / Work / Muted)
+  for (const chip of el('folder-tabs').querySelectorAll('.folder-chip')) {
+    chip.addEventListener('click', () => {
+      state.folderTab = chip.dataset.folder;
+      for (const c of el('folder-tabs').querySelectorAll('.folder-chip')) {
+        const active = c === chip;
+        c.classList.toggle('active', active);
+        c.setAttribute('aria-selected', String(active));
+      }
+      renderConversationList();
+    });
+  }
+
+  // Move the active chat into a folder (info drawer)
+  el('chat-folder-select').addEventListener('change', async (e) => {
+    const conv = findConv(state.activeConvId);
+    if (!conv) return;
+    const folder = e.target.value || null;
+    try {
+      const res = await api.setConversationFolder(conv.id, folder);
+      conv.folderForMe = res.folder;
+      renderConversationList();
+      showToast(res.folder
+        ? `Moved to ${res.folder === 'friends' ? 'Friends' : 'Work'}.`
+        : 'Removed from folder.');
+    } catch (err) {
+      showToast(err.message);
+      e.target.value = conv.folderForMe || '';
+    }
+  });
+
+  // Edit mode: cancel button
+  el('edit-cancel-btn').addEventListener('click', cancelEditMessage);
+
+  // Schedule message (text-only, pick a future time)
+  const toLocalInputValue = (d) => {
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+  el('schedule-btn').addEventListener('click', () => {
+    if (!state.activeConvId) return;
+    const body = el('message-input').value.trim();
+    if (!body) {
+      showToast('Type a message first, then schedule it.');
+      return;
+    }
+    if (!el('staged-media-banner').classList.contains('hidden')) {
+      showToast('Scheduled sending supports text messages only.');
+      return;
+    }
+    const d = new Date(Date.now() + 60 * 60 * 1000);
+    d.setSeconds(0, 0);
+    el('schedule-time').value = toLocalInputValue(d);
+    el('schedule-time').min = toLocalInputValue(new Date());
+    el('schedule-popover').classList.remove('hidden');
+    el('schedule-time').focus();
+  });
+  el('schedule-dismiss').addEventListener('click', () => {
+    el('schedule-popover').classList.add('hidden');
+  });
+  el('schedule-confirm').addEventListener('click', async () => {
+    if (!state.activeConvId) return;
+    const body = el('message-input').value.trim();
+    const ts = new Date(el('schedule-time').value).getTime();
+    if (!body) {
+      showToast('Type a message first, then schedule it.');
+      return;
+    }
+    if (!Number.isFinite(ts) || ts <= Date.now()) {
+      showToast('Pick a future time.');
+      return;
+    }
+    try {
+      const convId = state.activeConvId;
+      await api.scheduleMessage(convId, body, ts);
+      el('schedule-popover').classList.add('hidden');
+      el('message-input').value = '';
+      el('message-input').dispatchEvent(new Event('input'));
+      showToast(`Scheduled for ${new Date(ts).toLocaleString([], {
+        month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'
+      })}`);
+      await fetchScheduled(convId);
+      renderMessages();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
 
   // Pin chat to top
   el('pin-chat-btn').addEventListener('click', async () => {

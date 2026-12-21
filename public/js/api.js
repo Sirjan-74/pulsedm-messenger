@@ -111,6 +111,25 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ conversationId })
     }),
+  editMessage: (messageId, body) =>
+    request(`/api/messages/${encodeURIComponent(messageId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ body })
+    }),
+  setConversationFolder: (conversationId, folder) =>
+    request(`/api/conversations/${encodeURIComponent(conversationId)}/folder`, {
+      method: 'PATCH',
+      body: JSON.stringify({ folder })
+    }),
+  scheduleMessage: (conversationId, body, scheduledFor) =>
+    request(`/api/conversations/${encodeURIComponent(conversationId)}/schedule`, {
+      method: 'POST',
+      body: JSON.stringify({ body, scheduledFor })
+    }),
+  getScheduled: (conversationId) =>
+    request(`/api/conversations/${encodeURIComponent(conversationId)}/scheduled`),
+  cancelScheduled: (scheduledId) =>
+    request(`/api/scheduled/${encodeURIComponent(scheduledId)}`, { method: 'DELETE' }),
   acceptRequest: (conversationId) =>
     request(`/api/conversations/${encodeURIComponent(conversationId)}/accept`, { method: 'POST' }),
   declineRequest: (conversationId) =>
