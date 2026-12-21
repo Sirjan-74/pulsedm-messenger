@@ -2406,3 +2406,60 @@ test('privacy flags ride along every user payload; accent color is allowlisted',
   });
   assert.equal(l3.data.user.avatarColor, validColor, 'accent persists through login');
 });
+
+test('linkify: URLs become safe clickable parts; non-http schemes never match', async () => {
+  // The splitter is a pure ESM module shared by the client renderer.
+  const { splitLinks, normalizeHref } = await import(
+    new URL('../public/js/linkify.mjs', `file://${__filename}`).href
+  );
+
+  // Plain text stays a single text part.
+  const plain = splitLinks('hello there');
+  assert.deepEqual(plain, [{ type: 'text', value: 'hello there' }]);
+
+  // Mid-sentence https link splits into text / url / text.
+  const mid = splitLinks('chalo https://example.com/path dekho');
+  assert.deepEqual(mid.map((p) => p.type), ['text', 'url', 'text']);
+  assert.equal(mid[1].value, 'https://example.com/path');
+  assert.equal(mid[1].href, 'https://example.com/path');
+
+  // Bare www link gets an https href.
+  const www = splitLinks('visit www.example.com now');
+  assert.equal(www[1].type, 'url');
+  assert.equal(www[1].href, 'https://www.example.com');
+
+  // Trailing sentence punctuation is not part of the URL.
+  const punct = splitLinks('see https://example.com.');
+  assert.equal(punct[0].value, 'see ');
+  assert.equal(punct[1].value, 'https://example.com');
+  assert.equal(punct[2].value, '.');
+
+  // Dangerous schemes can never become links (no http/www prefix).
+  for (const evil of [
+    'javascript:alert(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'vbscript:msgbox(1)',
+    'JAVASCRIPT:alert(1)'
+  ]) {
+    const parts = splitLinks(evil);
+    assert.ok(
+      parts.every((p) => p.type === 'text'),
+      `unsafe scheme stays text: ${evil}`
+    );
+  }
+
+  // Truncated prefixes stay plain text too.
+  assert.deepEqual(splitLinks('https://'), [{ type: 'text', value: 'https://' }]);
+  assert.deepEqual(splitLinks('www.'), [{ type: 'text', value: 'www.' }]);
+
+  // normalizeHref only ever produces http(s).
+  assert.equal(normalizeHref('www.a.com'), 'https://www.a.com');
+  assert.equal(normalizeHref('http://a.com'), 'http://a.com');
+
+  // The module itself is served with a JavaScript content type (browsers
+  // refuse to execute modules with the wrong MIME).
+  const served = await apiReq('/js/linkify.mjs');
+  assert.equal(served.res.status, 200);
+  const ct = served.res.headers.get('content-type') || '';
+  assert.ok(/javascript|ecmascript/.test(ct), `JS content-type, got: ${ct}`);
+});
